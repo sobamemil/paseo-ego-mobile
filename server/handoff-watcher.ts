@@ -1,0 +1,161 @@
+import type { EgoOwnership, EgoTaskSpace } from "../shared/contracts";
+import type { EgoMobileSettings } from "../shared/settings";
+import type { WorkerBridge } from "./worker-manager";
+
+export interface HandoffNotificationInput {
+  title: string;
+  body: string;
+  key: string;
+  open: { type: "screen"; screenId: string; params: Record<string, string> };
+  data: Record<string, string>;
+}
+
+export interface HandoffWatcherDeps {
+  bridge: WorkerBridge;
+  settings: () => EgoMobileSettings;
+  /** Suppresses notifications for spaces Ego Mobile itself released moments ago. */
+  wasSelfReleased: (spaceId: number) => boolean;
+  notify: (input: HandoffNotificationInput) => unknown | Promise<unknown>;
+  onSummary: (summary: {
+    available: boolean;
+    waitingCount: number;
+    totalSpaces: number;
+    waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
+  }) => void;
+  /** Override for tests. */
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface HandoffSummary {
+  available: boolean;
+  waitingCount: number;
+  totalSpaces: number;
+  waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
+}
+
+export interface HandoffWatcher {
+  start(): void;
+  stop(): void;
+  /** One poll cycle; resolves with the summary it broadcast (or null when offline). */
+  pollOnce(): Promise<HandoffSummary | null>;
+}
+
+const OFFLINE_BACKOFF_FACTOR = 4;
+const OFFLINE_BACKOFF_CAP_MS = 60_000;
+
+export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
+  const now = deps.now ?? (() => Date.now());
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? ((timer) => clearTimeout(timer));
+
+  const knownOwnership = new Map<number, EgoOwnership>();
+  let seeded = false;
+  let offline = false;
+  let running = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let polling: Promise<HandoffSummary | null> | null = null;
+
+  function baseIntervalMs(): number {
+    return Math.max(3, deps.settings().handoffPollSeconds) * 1000;
+  }
+
+  function schedule(): void {
+    if (!running) return;
+    if (timer) clearTimer(timer);
+    const delay = offline
+      ? Math.min(OFFLINE_BACKOFF_CAP_MS, baseIntervalMs() * OFFLINE_BACKOFF_FACTOR)
+      : baseIntervalMs();
+    timer = setTimer(() => { void pollOnce(); }, delay);
+  }
+
+  async function pollOnce(): Promise<{
+    available: boolean;
+    waitingCount: number;
+    totalSpaces: number;
+    waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
+  } | null> {
+    if (polling) return polling;
+    polling = (async () => {
+      let spaces: EgoTaskSpace[] | null = null;
+      try {
+        const result = await deps.bridge.request<{ spaces: EgoTaskSpace[] }>("GET", "/spaces");
+        spaces = result.spaces || [];
+        offline = false;
+      } catch {
+        // Offline: back off quietly, never spam logs (G9).
+        offline = true;
+        schedule();
+        return null;
+      }
+
+      const waiting = spaces.filter((space) => space.ownership === "agentDelegatedToUser");
+      if (!seeded) {
+        // First successful poll seeds without firing notifications for
+        // spaces that were already waiting.
+        for (const space of spaces) knownOwnership.set(space.id, space.ownership);
+        seeded = true;
+      } else {
+        const liveIds = new Set(spaces.map((space) => space.id));
+        for (const id of [...knownOwnership.keys()]) {
+          if (!liveIds.has(id)) knownOwnership.delete(id);
+        }
+        for (const space of spaces) {
+          const previous = knownOwnership.get(space.id);
+          knownOwnership.set(space.id, space.ownership);
+          const enteredWaiting = previous !== undefined && previous !== "agentDelegatedToUser"
+            && space.ownership === "agentDelegatedToUser";
+          if (enteredWaiting && !deps.wasSelfReleased(space.id)) {
+            const notifyEnabled = deps.settings().notifyOnHandoff;
+            if (notifyEnabled) {
+              void Promise.resolve(deps.notify({
+                title: "Ego Mobile",
+                body: space.name || ("Space " + space.id),
+                key: "ego-handoff:" + space.id,
+                open: {
+                  type: "screen", screenId: "browser",
+                  params: { spaceId: String(space.id) },
+                },
+                data: { spaceId: String(space.id) },
+              })).catch(() => {});
+            }
+          }
+        }
+      }
+
+      const summary = {
+        available: true,
+        waitingCount: waiting.length,
+        totalSpaces: spaces.length,
+        waitingSpaces: waiting.map((space) => ({
+          id: space.id,
+          name: space.name,
+          recentTabTitles: space.recentTabTitles || [],
+        })),
+      };
+      deps.onSummary(summary);
+      schedule();
+      return summary;
+    })();
+    try {
+      return await polling;
+    } finally {
+      polling = null;
+    }
+  }
+
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      void pollOnce();
+    },
+    stop() {
+      running = false;
+      if (timer) clearTimer(timer);
+      timer = null;
+    },
+    pollOnce,
+  };
+}

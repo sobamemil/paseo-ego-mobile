@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createHandoffWatcher } from "./handoff-watcher";
+import type { WorkerBridge } from "./worker-manager";
+import type { EgoMobileSettings } from "../shared/settings";
+import type { EgoTaskSpace } from "../shared/contracts";
+
+const SETTINGS: EgoMobileSettings = {
+  egoBrowserPath: "",
+  frameFormat: "webp",
+  quality: "medium",
+  notifyOnHandoff: true,
+  handoffPollSeconds: 5,
+  defaultProfileId: "",
+  idleReleaseSeconds: 120,
+};
+
+function bridgeWith(spaces: EgoTaskSpace[] | Error): WorkerBridge & { requests: number } {
+  const state = { requests: 0 };
+  return {
+    get requests() { return state.requests; },
+    async ensure() { return { port: 1, pid: 1, nodeVersion: "v1", version: "0.6.5" }; },
+    async request<T = unknown>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+      state.requests += 1;
+      if (spaces instanceof Error) throw spaces;
+      if (path === "/spaces") return { spaces } as T;
+      return { ok: true } as T;
+    },
+    openStream() { return { close() {}, done: Promise.resolve() }; },
+    async heartbeat() {},
+    async dispose() {},
+  };
+}
+
+function watcherWith(
+  bridge: WorkerBridge,
+  options: {
+    spaces?: EgoTaskSpace[];
+    selfReleased?: boolean;
+    notifyOnHandoff?: boolean;
+  } = {},
+) {
+  const notifications: Array<{ body: string; spaceId: string }> = [];
+  const summaries: Array<{ waitingCount: number; totalSpaces: number }> = [];
+  const timers: Array<{ fn: () => void; ms: number }> = [];
+  const watcher = createHandoffWatcher({
+    bridge,
+    settings: () => ({
+      ...SETTINGS,
+      notifyOnHandoff: options.notifyOnHandoff ?? true,
+    }),
+    wasSelfReleased: () => options.selfReleased ?? false,
+    notify: (input) => {
+      notifications.push({ body: input.body, spaceId: input.data.spaceId });
+    },
+    onSummary: (summary) => summaries.push(summary),
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return 1 as never; },
+    clearTimer: () => {},
+  });
+  return { watcher, notifications, summaries, timers };
+}
+
+test("first poll seeds ownership without notifying", async () => {
+  const spaces: EgoTaskSpace[] = [
+    { id: 1, name: "demo", ownership: "agentDelegatedToUser", recentTabTitles: ["Doc"] },
+  ];
+  const { watcher, notifications, summaries } = watcherWith(bridgeWith(spaces));
+  const summary = await watcher.pollOnce();
+  assert.equal(notifications.length, 0, "seeding never notifies");
+  assert.equal(summary?.waitingCount, 1);
+  assert.equal(summary?.totalSpaces, 1);
+  assert.deepEqual(summary?.waitingSpaces[0], { id: 1, name: "demo", recentTabTitles: ["Doc"] });
+  assert.equal(summaries.length, 1);
+});
+
+test("transition into waiting notifies once with the space id", async () => {
+  const spaces: EgoTaskSpace[] = [
+    { id: 2, name: "handoff", ownership: "agent", recentTabTitles: [] },
+  ];
+  const bridge = bridgeWith(spaces);
+  const { watcher, notifications } = watcherWith(bridge);
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 0);
+  // Agent hands the space to the user.
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].spaceId, "2");
+  // Staying in waiting does not re-notify.
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 1);
+});
+
+test("self-released spaces are suppressed", async () => {
+  const spaces: EgoTaskSpace[] = [
+    { id: 3, name: "mine", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { selfReleased: true });
+  await watcher.pollOnce();
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 0);
+});
+
+test("notifications respect the settings toggle", async () => {
+  const spaces: EgoTaskSpace[] = [
+    { id: 4, name: "quiet", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { notifyOnHandoff: false });
+  await watcher.pollOnce();
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 0);
+});
+
+test("offline polls resolve null and back off without notifying", async () => {
+  const bridge = bridgeWith(new Error("ECONNRESET"));
+  const { watcher, notifications, timers } = watcherWith(bridge);
+  watcher.start();
+  const summary = await watcher.pollOnce();
+  assert.equal(summary, null);
+  assert.equal(notifications.length, 0);
+  // Backoff is base interval times four, capped at sixty seconds.
+  const backoff = timers[timers.length - 1];
+  assert.ok(backoff);
+  assert.equal(backoff.ms, SETTINGS.handoffPollSeconds * 1000 * 4);
+  watcher.stop();
+});
+
+test("start and stop guard the polling loop", async () => {
+  const spaces: EgoTaskSpace[] = [];
+  const { watcher } = watcherWith(bridgeWith(spaces));
+  watcher.start();
+  watcher.start();
+  await watcher.pollOnce();
+  watcher.stop();
+  // After stop, schedule() is a no-op and no timers fire.
+  const summary = await watcher.pollOnce();
+  assert.equal(summary?.waitingCount, 0);
+});

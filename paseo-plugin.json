@@ -1,0 +1,15 @@
+{
+  "id": "ego-mobile",
+  "name": "Ego Mobile",
+  "description": "View and control your local ego lite browser from Paseo on mobile, desktop, and web.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.3"
+  },
+  "translations": {
+    "ko": {
+      "name": "Ego Mobile",
+      "description": "모바일·데스크톱·웹 Paseo에서 맥의 ego lite 브라우저 화면을 보고 로그인과 조작을 직접 처리합니다."
+    }
+  }
+}
