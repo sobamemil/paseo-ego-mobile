@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createHandoffWatcher } from "./handoff-watcher";
+import { createHandoffWatcher, sortSpaces } from "./handoff-watcher";
 import type { WorkerBridge } from "./worker-manager";
 import type { EgoMobileSettings } from "../shared/settings";
 import type { EgoTaskSpace } from "../shared/contracts";
@@ -137,4 +137,29 @@ test("start and stop guard the polling loop", async () => {
   // After stop, schedule() is a no-op and no timers fire.
   const summary = await watcher.pollOnce();
   assert.equal(summary?.waitingCount, 0);
+});
+
+test("new space created in waiting state after seeding notifies once", async () => {
+  const spaces: EgoTaskSpace[] = [
+    { id: 1, name: "existing", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces));
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 0);
+  spaces.push({ id: 9, name: "instant-handoff", ownership: "agentDelegatedToUser", recentTabTitles: [] });
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].spaceId, "9");
+});
+
+test("sortSpaces orders waiting, user, agent, then ascending id", () => {
+  const input: EgoTaskSpace[] = [
+    { id: 5, name: "agent-5", ownership: "agent", recentTabTitles: [] },
+    { id: 4, name: "user-4", ownership: "user", recentTabTitles: [] },
+    { id: 3, name: "waiting-3", ownership: "agentDelegatedToUser", recentTabTitles: [] },
+    { id: 2, name: "agent-2", ownership: "agent", recentTabTitles: [] },
+    { id: 1, name: "waiting-1", ownership: "agentDelegatedToUser", recentTabTitles: [] },
+  ];
+  const sorted = sortSpaces(input);
+  assert.deepEqual(sorted.map((s) => s.id), [1, 3, 4, 2, 5]);
 });

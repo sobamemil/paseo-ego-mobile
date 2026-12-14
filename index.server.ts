@@ -40,6 +40,7 @@ export default function contribute(server: PluginServerContext): () => void {
   });
 
   const summarySubscribers = new Set<(event: EgoSummaryEvent) => void>();
+  let latestSummary: EgoSummaryEvent | null = null;
   const watcher: HandoffWatcher = createHandoffWatcher({
     bridge,
     settings,
@@ -47,6 +48,7 @@ export default function contribute(server: PluginServerContext): () => void {
     notify: (input) => server.notifications.send(input),
     onSummary: (summary) => {
       const event: EgoSummaryEvent = { type: "summary", ...summary };
+      latestSummary = event;
       for (const push of [...summarySubscribers]) {
         try {
           void Promise.resolve(push(event)).catch(() => {
@@ -60,9 +62,21 @@ export default function contribute(server: PluginServerContext): () => void {
   });
 
   server.handle(egoStatusRpc, () => controller.status());
-  server.handle(egoSpaceCreateRpc, (input) => controller.spaceCreate(input));
-  server.handle(egoSpaceControlRpc, (input) => controller.spaceControl(input));
-  server.handle(egoSpaceCloseRpc, (input) => controller.spaceClose(input));
+  server.handle(egoSpaceCreateRpc, async (input) => {
+    const result = await controller.spaceCreate(input);
+    void watcher.pollOnce();
+    return result;
+  });
+  server.handle(egoSpaceControlRpc, async (input) => {
+    const result = await controller.spaceControl(input);
+    void watcher.pollOnce();
+    return result;
+  });
+  server.handle(egoSpaceCloseRpc, async (input) => {
+    const result = await controller.spaceClose(input);
+    void watcher.pollOnce();
+    return result;
+  });
   server.handle(egoTabsListRpc, (input) => controller.tabsList(input));
   server.handle(egoTabActionRpc, (input) => controller.tabAction(input));
   server.handle(egoNavigateRpc, (input) => controller.navigate(input));
@@ -116,10 +130,22 @@ export default function contribute(server: PluginServerContext): () => void {
   });
 
   server.handle(egoSummarySubscription, (_input, context) => {
-    summarySubscribers.add(context.push as (event: EgoSummaryEvent) => void);
+    const push = context.push as (event: EgoSummaryEvent) => void;
+    summarySubscribers.add(push);
     context.signal.addEventListener("abort", () => {
-      summarySubscribers.delete(context.push as (event: EgoSummaryEvent) => void);
+      summarySubscribers.delete(push);
     });
+    if (latestSummary) {
+      try {
+        void Promise.resolve(push(latestSummary)).catch(() => {
+          summarySubscribers.delete(push);
+        });
+      } catch {
+        summarySubscribers.delete(push);
+      }
+    } else {
+      void watcher.pollOnce();
+    }
   });
 
   void resolveEgoBrowserPath(settings().egoBrowserPath, async () => {}).then((resolved) => {

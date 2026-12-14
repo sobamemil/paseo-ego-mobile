@@ -16,12 +16,7 @@ export interface HandoffWatcherDeps {
   /** Suppresses notifications for spaces Ego Mobile itself released moments ago. */
   wasSelfReleased: (spaceId: number) => boolean;
   notify: (input: HandoffNotificationInput) => unknown | Promise<unknown>;
-  onSummary: (summary: {
-    available: boolean;
-    waitingCount: number;
-    totalSpaces: number;
-    waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
-  }) => void;
+  onSummary: (summary: HandoffSummary) => void;
   /** Override for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -33,6 +28,23 @@ export interface HandoffSummary {
   waitingCount: number;
   totalSpaces: number;
   waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
+  spaces: EgoTaskSpace[];
+}
+
+const OWNERSHIP_ORDER: Record<EgoOwnership, number> = {
+  agentDelegatedToUser: 0,
+  user: 1,
+  agent: 2,
+};
+
+export function sortSpaces(spaces: readonly EgoTaskSpace[]): EgoTaskSpace[] {
+  return [...spaces].sort((a, b) => {
+    const rankDiff = OWNERSHIP_ORDER[a.ownership] - OWNERSHIP_ORDER[b.ownership];
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    return a.id - b.id;
+  });
 }
 
 export interface HandoffWatcher {
@@ -70,12 +82,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
     timer = setTimer(() => { void pollOnce(); }, delay);
   }
 
-  async function pollOnce(): Promise<{
-    available: boolean;
-    waitingCount: number;
-    totalSpaces: number;
-    waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
-  } | null> {
+  async function pollOnce(): Promise<HandoffSummary | null> {
     if (polling) return polling;
     polling = (async () => {
       let spaces: EgoTaskSpace[] | null = null;
@@ -104,7 +111,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
         for (const space of spaces) {
           const previous = knownOwnership.get(space.id);
           knownOwnership.set(space.id, space.ownership);
-          const enteredWaiting = previous !== undefined && previous !== "agentDelegatedToUser"
+          const enteredWaiting = previous !== "agentDelegatedToUser"
             && space.ownership === "agentDelegatedToUser";
           if (enteredWaiting && !deps.wasSelfReleased(space.id)) {
             const notifyEnabled = deps.settings().notifyOnHandoff;
@@ -124,7 +131,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
         }
       }
 
-      const summary = {
+      const summary: HandoffSummary = {
         available: true,
         waitingCount: waiting.length,
         totalSpaces: spaces.length,
@@ -133,6 +140,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
           name: space.name,
           recentTabTitles: space.recentTabTitles || [],
         })),
+        spaces: sortSpaces(spaces),
       };
       deps.onSummary(summary);
       schedule();

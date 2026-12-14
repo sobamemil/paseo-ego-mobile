@@ -300,6 +300,7 @@ export const EgoSummaryEventSchema = z.object({
     name: z.string(),
     recentTabTitles: z.array(z.string()),
   })),
+  spaces: z.array(EgoTaskSpaceSchema).default([]),
 });
 export type EgoSummaryEvent = z.infer<typeof EgoSummaryEventSchema>;
 

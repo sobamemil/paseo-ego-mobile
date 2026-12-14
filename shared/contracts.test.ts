@@ -137,6 +137,19 @@ test("stream and summary events parse their documented shapes", () => {
     waitingSpaces: [{ id: 3, name: "demo", recentTabTitles: ["Doc"] }],
   });
   assert.equal(summary.waitingCount, 1);
+  assert.deepEqual(summary.spaces, []);
+  const summaryWithSpaces = EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: 1,
+    totalSpaces: 2,
+    waitingSpaces: [{ id: 3, name: "demo", recentTabTitles: ["Doc"] }],
+    spaces: [
+      { id: 3, name: "demo", ownership: "agentDelegatedToUser", recentTabTitles: ["Doc"] },
+      { id: 1, name: "working", ownership: "agent", recentTabTitles: [] },
+    ],
+  });
+  assert.equal(summaryWithSpaces.spaces.length, 2);
   assert.equal(
     EgoStreamEventSchema.safeParse({ type: "frame", sequence: 1 }).success,
     false,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
   useRpc,
@@ -56,7 +56,7 @@ const EMPTY_STATE: BrowserState = {
   controlled: false,
 };
 
-export function BrowserScreen({ theme, layout, params, openScreen }: PluginScreenProps) {
+export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const status = useRpc(egoStatusRpc);
@@ -79,7 +79,8 @@ export function BrowserScreen({ theme, layout, params, openScreen }: PluginScree
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
   const [busy, setBusy] = useState(false);
   const [available, setAvailable] = useState<boolean | null>(null);
-  const [showSpaces, setShowSpaces] = useState(layout.compact);
+  const [showSpaces, setShowSpaces] = useState(params.spaceId ? false : layout.compact);
+  const openGenerationRef = useRef(0);
 
   // Probe worker availability once on mount and when a space is opened.
   useEffect(() => {
@@ -133,19 +134,49 @@ export function BrowserScreen({ theme, layout, params, openScreen }: PluginScree
     };
   }, [spaceId, targetId, layout.compact]);
 
-  const refreshTabs = useCallback(async (id: number) => {
+  const openSpace = useCallback(async (id: number) => {
+    const generation = ++openGenerationRef.current;
+    setSpaceId(id);
+    setShowSpaces(false);
+    setTargetId(null);
+    setTabs([]);
+    setFrame(null);
+    setBrowser(EMPTY_STATE);
+    setBusy(true);
     try {
+      await controlSpace({ spaceId: id, action: "take" });
+      if (openGenerationRef.current !== generation) {
+        return;
+      }
+      setBrowser((current) => ({ ...current, controlled: true }));
       const result = await listTabs({ spaceId: id });
+      if (openGenerationRef.current !== generation) {
+        return;
+      }
       setTabs(result.tabs);
-      if (result.activeTargetId) setTargetId(result.activeTargetId);
-    } catch { /* space may have closed */ }
-  }, [listTabs]);
+      setTargetId(result.activeTargetId ?? result.tabs[0]?.targetId ?? null);
+    } catch (error) {
+      if (openGenerationRef.current === generation) {
+        toast.error(String((error as Error).message || error));
+      }
+    } finally {
+      if (openGenerationRef.current === generation) {
+        setBusy(false);
+      }
+    }
+  }, [controlSpace, listTabs, toast]);
 
-  // Load tabs whenever the space changes.
   useEffect(() => {
-    if (spaceId === null) return;
-    void refreshTabs(spaceId);
-  }, [spaceId, refreshTabs]);
+    if (!params.spaceId) {
+      return;
+    }
+    const parsedId = Number(params.spaceId);
+    if (!Number.isFinite(parsedId)) {
+      return;
+    }
+    setShowSpaces(false);
+    void openSpace(parsedId);
+  }, [params.spaceId, openSpace]);
 
   const run = useCallback(async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -158,28 +189,16 @@ export function BrowserScreen({ theme, layout, params, openScreen }: PluginScree
     }
   }, [toast]);
 
-  const selectSpace = useCallback((id: number) => {
-    setSpaceId(id);
-    setTargetId(null);
-    setFrame(null);
-    setBrowser(EMPTY_STATE);
-    setShowSpaces(false);
-    openScreen({ screenId: "browser", params: { spaceId: String(id) } });
-  }, [openScreen]);
-
   const handleCreate = useCallback((name: string) => {
     void run(async () => {
       const result = await createSpace({ name });
-      selectSpace(result.space.id);
+      await openSpace(result.space.id);
     });
-  }, [run, createSpace, selectSpace]);
+  }, [run, createSpace, openSpace]);
 
   const handleTake = useCallback((id: number) => {
-    void run(async () => {
-      await controlSpace({ spaceId: id, action: "take" });
-      if (spaceId === id) setBrowser((current) => ({ ...current, controlled: true }));
-    });
-  }, [run, controlSpace, spaceId]);
+    void openSpace(id);
+  }, [openSpace]);
 
   const handleRelease = useCallback((id: number) => {
     void run(async () => {
@@ -356,16 +375,18 @@ export function BrowserScreen({ theme, layout, params, openScreen }: PluginScree
     );
   }
 
-  const spaces = (summary?.waitingSpaces ?? []).map((space) => ({
-    ...space,
-    ownership: "agentDelegatedToUser" as const,
-  }));
+  const spaces = (summary?.spaces && summary.spaces.length > 0)
+    ? summary.spaces
+    : (summary?.waitingSpaces ?? []).map((space) => ({
+      ...space,
+      ownership: "agentDelegatedToUser" as const,
+    }));
 
   return (
     <View style={styles.screen}>
       <View style={styles.header}>
         <ViewportButton
-          icon="Settings"
+          icon="Layers"
           label={t("spaces")}
           theme={theme}
           compact={layout.compact}
@@ -378,6 +399,16 @@ export function BrowserScreen({ theme, layout, params, openScreen }: PluginScree
           <View style={styles.badge}>
             <Text style={styles.badgeText}>{summary.waitingCount}</Text>
           </View>
+        ) : null}
+        {spaceId !== null && browser.controlled ? (
+          <ViewportButton
+            icon="Check"
+            label="Done"
+            theme={theme}
+            compact={layout.compact}
+            disabled={busy}
+            onPress={() => handleRelease(spaceId)}
+          />
         ) : null}
         <ViewportButton
           icon="Plus"
@@ -398,7 +429,7 @@ export function BrowserScreen({ theme, layout, params, openScreen }: PluginScree
             activeSpaceId={spaceId}
             busy={busy}
             onCreate={handleCreate}
-            onSelect={selectSpace}
+            onSelect={openSpace}
             onClose={handleClose}
             onTake={handleTake}
             onRelease={handleRelease}
