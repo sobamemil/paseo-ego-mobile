@@ -4,6 +4,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { BrowserScreen } from "./client/browser-screen";
+import { ChatHandoffBanner } from "./client/chat-handoff-banner";
 import { EgoSettings } from "./client/settings";
 import { messages } from "./client/messages";
 
@@ -49,6 +50,10 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: "browser" });
     },
   });
+  const removeHandoffBanner = client.addChatFooterItem({
+    id: "handoff-banner",
+    Component: ChatHandoffBanner,
+  });
   const removeSlashCommand = client.addSlashCommand({
     name: "ego-mobile",
     context: "workspace",
@@ -64,6 +69,7 @@ export default function contribute(client: PluginClientContext) {
     removeSettings();
     removeWorkspacePanel();
     removeCommandCenter();
+    removeHandoffBanner();
     removeSlashCommand();
   };
 }

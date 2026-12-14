@@ -1,7 +1,12 @@
 {
   "title": "Ego Browser",
-  "spaces": "Spaces",
-  "noSpaces": "No task spaces yet",
+  "spaces": "Browser spaces",
+  "openSpace": "Open space",
+  "done": "Done",
+  "viewport": "Browser viewport",
+  "frame": "Browser frame",
+  "readOnly": "View only",
+  "noSpaces": "No browser spaces yet",
   "createSpace": "New space",
   "spaceName": "Space name",
   "create": "Create",
@@ -9,9 +14,9 @@
   "takeControl": "Take control",
   "releaseControl": "Give back",
   "closeSpace": "Close space",
-  "waiting": "Waiting for you",
-  "ownedByAgent": "Agent is working",
-  "ownedByUser": "Yours",
+  "waiting": "Waiting for sign-in",
+  "ownedByAgent": "Agent",
+  "ownedByUser": "In control",
   "tabs": "Tabs",
   "newTab": "New tab",
   "closeTab": "Close tab",
@@ -53,5 +58,9 @@
   "backspace": "Backspace",
   "escape": "Escape",
   "arrowUp": "Up",
-  "arrowDown": "Down"
+  "arrowDown": "Down",
+  "resetZoom": "Reset zoom",
+  "more": "More",
+  "keyboard": "Keyboard",
+  "open": "Open"
 }

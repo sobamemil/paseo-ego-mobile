@@ -1,9 +1,36 @@
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { Image, View, type ImageStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
+import type { Zoom } from "../shared/geometry";
 
+type Slot = 0 | 1;
 type FrameSlot = { uri: string; loaded: boolean };
 type FrameSlots = [FrameSlot, FrameSlot];
+type BufferState = { slots: FrameSlots; activeSlot: Slot; requestedSlot: Slot };
+
+function requestFrame(state: BufferState, uri: string): BufferState {
+  const { slots, activeSlot } = state;
+  if (slots[state.requestedSlot].uri === uri) return state;
+  if (slots[activeSlot].uri === uri) return { ...state, requestedSlot: activeSlot };
+
+  const back = activeSlot === 0 ? 1 : 0;
+  if (slots[back].uri === uri) {
+    // A cached image need not emit another load event when displayed again.
+    return { slots, requestedSlot: back, activeSlot: slots[back].loaded ? back : activeSlot };
+  }
+  const next: FrameSlots = [...slots];
+  next[back] = { uri, loaded: false };
+  return { slots: next, requestedSlot: back, activeSlot };
+}
+
+function finishFrame(state: BufferState, slot: Slot, source: FrameSlot): BufferState {
+  // Match the request object, not just its URI. An older load may use the same URI.
+  if (state.slots[slot] !== source || source.loaded) return state;
+  const slots: FrameSlots = [...state.slots];
+  slots[slot] = { ...source, loaded: true };
+  const activeSlot = state.requestedSlot === slot ? slot : state.activeSlot;
+  return { ...state, slots, activeSlot };
+}
 
 export interface FrameImageProps {
   dataBase64: string;
@@ -12,77 +39,61 @@ export interface FrameImageProps {
   height: number;
   theme: PluginTheme;
   compact: boolean;
+  zoom?: Zoom;
+  label?: string;
   style?: ImageStyle;
 }
 
-/**
- * Renders the latest screencast frame using double-buffered Image slots.
- * Incoming frames load into the hidden back slot and promote on onLoad.
- */
+/** Keep the current image visible until the requested image has loaded. */
 export function FrameImage({
   dataBase64,
   mimeType,
   width,
   height,
   theme,
-  compact,
+  zoom,
+  label,
   style,
 }: FrameImageProps) {
   const uri = useMemo(
     () => "data:" + mimeType + ";base64," + dataBase64,
     [mimeType, dataBase64],
   );
-  const [slots, setSlots] = useState<FrameSlots>([
-    { uri, loaded: false },
-    { uri: "", loaded: false },
-  ]);
-  const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
-
-  useEffect(() => {
-    if (slots[activeSlot].uri === uri) return;
-    const backSlot = activeSlot === 0 ? 1 : 0;
-    const back = slots[backSlot];
-    if (back.uri === uri) {
-      // A cached source will not emit onLoad again when the frame repeats.
-      if (back.loaded) setActiveSlot(backSlot);
-      return;
-    }
-    const next: FrameSlots = [...slots];
-    next[backSlot] = { uri, loaded: false };
-    setSlots(next);
-  }, [uri, activeSlot, slots]);
+  const [{ slots, activeSlot }, setBuffer] = useState<BufferState>(() => ({
+    slots: [{ uri, loaded: false }, { uri: "", loaded: false }],
+    activeSlot: 0,
+    requestedSlot: 0,
+  }));
+  useLayoutEffect(() => {
+    setBuffer(previous => requestFrame(previous, uri));
+  }, [uri]);
 
   const baseStyle: ImageStyle = {
     position: "absolute",
     top: 0,
     left: 0,
-    right: 0,
-    bottom: 0,
-    width: width || undefined,
-    height: height || undefined,
+    width: width || "100%",
+    height: height || "100%",
     resizeMode: "contain",
     backgroundColor: theme.colors.surface1,
   };
 
   return (
-    <View style={{ position: "relative", flex: 1, margin: compact ? 4 : 8 }}>
+    <View style={{
+      flex: 1,
+      transform: zoom ? [{ translateX: zoom.x }, { translateY: zoom.y }, { scale: zoom.scale }] : undefined,
+    }}>
       {([0, 1] as const).map((slot) => {
-        const slotUri = slots[slot].uri;
-        if (!slotUri) return null;
+        const source = slots[slot];
+        if (!source.uri) return null;
         const isActive = activeSlot === slot;
         return (
           <Image
             key={slot}
-            source={{ uri: slotUri }}
-            accessibilityLabel={isActive ? "Browser frame" : undefined}
-            onLoad={() => {
-              setSlots((prev) => {
-                if (prev[slot].uri !== slotUri || prev[slot].loaded) return prev;
-                const next: FrameSlots = [...prev];
-                next[slot] = { uri: slotUri, loaded: true };
-                return next;
-              });
-            }}
+            source={{ uri: source.uri }}
+            accessible={isActive}
+            accessibilityLabel={isActive ? label : undefined}
+            onLoad={() => setBuffer(previous => finishFrame(previous, slot, source))}
             style={[baseStyle, style, { opacity: isActive ? 1 : 0 }]}
           />
         );

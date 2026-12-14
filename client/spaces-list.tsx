@@ -1,6 +1,8 @@
 import { useCallback, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { useTranslation } from "@getpaseo/plugin/client";
+import { messages } from "./messages";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { EgoTaskSpace } from "../shared/contracts";
 
@@ -17,14 +19,14 @@ export interface SpacesListProps {
   onRelease(spaceId: number): void;
 }
 
-function ownershipLabel(space: EgoTaskSpace, theme: PluginTheme): { text: string; color: string } {
+function ownershipLabel(space: EgoTaskSpace, theme: PluginTheme) {
   if (space.ownership === "agentDelegatedToUser") {
-    return { text: "waiting for you", color: theme.colors.statusWarning };
+    return { key: "waiting" as const, color: theme.colors.statusWarning };
   }
   if (space.ownership === "user") {
-    return { text: "yours", color: theme.colors.statusSuccess };
+    return { key: "ownedByUser" as const, color: theme.colors.accent };
   }
-  return { text: "agent working", color: theme.colors.foregroundMuted };
+  return { key: "ownedByAgent" as const, color: theme.colors.foregroundMuted };
 }
 
 /** Sidebar list of task spaces with create, take, release, and close actions. */
@@ -40,6 +42,7 @@ export function SpacesList({
   onTake,
   onRelease,
 }: SpacesListProps) {
+  const { t } = useTranslation(messages);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
 
@@ -52,21 +55,34 @@ export function SpacesList({
   }, [name, onCreate]);
 
   const styles = useMemo(() => ({
-    list: { gap: compact ? 4 : 6, padding: compact ? 6 : 10 },
+    list: { gap: 10, padding: compact ? 12 : 16 },
+    header: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
+    title: { flex: 1, color: theme.colors.foreground, fontSize: 17, fontWeight: "700" as const },
+    status: {
+      alignSelf: "flex-start" as const,
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      borderRadius: 12,
+      backgroundColor: theme.colors.surface2,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      gap: 5,
+    },
     row: {
       flexDirection: "row" as const,
       alignItems: "center" as const,
       gap: 6,
-      padding: compact ? 6 : 8,
-      borderRadius: 10,
+      padding: 14,
+      borderRadius: 14,
       borderWidth: 1,
       borderColor: theme.colors.border,
       backgroundColor: theme.colors.surface1,
     },
     active: { borderColor: theme.colors.accent },
-    name: { color: theme.colors.foreground, fontSize: compact ? 13 : 14, flex: 1 },
-    meta: { color: theme.colors.foregroundMuted, fontSize: 11 },
-    button: { padding: compact ? 4 : 6 },
+    waiting: { borderColor: theme.colors.statusWarning },
+    name: { color: theme.colors.foreground, fontSize: 15, fontWeight: "600" as const },
+    meta: { color: theme.colors.foregroundMuted, fontSize: 12 },
+    button: { padding: 8 },
     field: {
       color: theme.colors.foreground,
       borderColor: theme.colors.border,
@@ -78,9 +94,12 @@ export function SpacesList({
       backgroundColor: theme.colors.surface0,
     },
     action: {
-      paddingHorizontal: 10,
-      paddingVertical: 6,
-      borderRadius: 8,
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 4,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 20,
       backgroundColor: theme.colors.accent,
     },
     actionText: { color: theme.colors.accentForeground, fontSize: 12 },
@@ -88,31 +107,51 @@ export function SpacesList({
   }), [theme, compact]);
 
   return (
-    <View style={styles.list} accessibilityLabel="Task spaces">
+    <View style={styles.list} accessibilityLabel={t("spaces")}>
+      <View style={styles.header}>
+        <Text style={styles.title} numberOfLines={1}>{t("spaces")}</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("createSpace")}
+          disabled={busy}
+          onPress={() => setCreating(true)}
+          style={[styles.action, busy ? { opacity: 0.5 } : null]}
+        >
+          <Icon name="Plus" size={15} color={theme.colors.accentForeground} />
+          <Text style={styles.actionText}>{t("createSpace")}</Text>
+        </Pressable>
+      </View>
       {spaces.length === 0 ? (
-        <Text style={styles.empty}>No task spaces yet</Text>
+        <Text style={styles.empty}>{t("noSpaces")}</Text>
       ) : null}
       {spaces.map((space) => {
         const label = ownershipLabel(space, theme);
         const active = space.id === activeSpaceId;
         return (
-          <View key={space.id} style={[styles.row, active ? styles.active : null]}>
+          <View key={space.id} style={[
+            styles.row,
+            active ? styles.active : null,
+            label.key === "waiting" ? styles.waiting : null,
+          ]}>
             <Pressable
-              style={{ flex: 1 }}
-              accessibilityLabel={"Open space " + space.name}
+              style={{ flex: 1, gap: 5 }}
+              accessibilityLabel={t("openSpace") + " " + space.name}
               onPress={() => onSelect(space.id)}
             >
               <Text style={styles.name} numberOfLines={1}>{space.name}</Text>
-              <Text style={[styles.meta, { color: label.color }]}>{label.text}</Text>
+              <View style={styles.status}>
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: label.color }} />
+                <Text style={[styles.meta, { color: label.color }]}>{t(label.key)}</Text>
+              </View>
               {space.recentTabTitles.length > 0 ? (
                 <Text style={styles.meta} numberOfLines={1}>
-                  {space.recentTabTitles.join(" · ")}
+                  {space.recentTabTitles[0]}
                 </Text>
               ) : null}
             </Pressable>
             {space.ownership !== "agent" ? (
               <Pressable
-                accessibilityLabel="Take control"
+                accessibilityLabel={t("takeControl")}
                 disabled={busy}
                 onPress={() => onTake(space.id)}
                 style={styles.button}
@@ -121,7 +160,7 @@ export function SpacesList({
               </Pressable>
             ) : (
               <Pressable
-                accessibilityLabel="Give back"
+                accessibilityLabel={t("releaseControl")}
                 disabled={busy}
                 onPress={() => onRelease(space.id)}
                 style={styles.button}
@@ -130,7 +169,7 @@ export function SpacesList({
               </Pressable>
             )}
             <Pressable
-              accessibilityLabel="Close space"
+              accessibilityLabel={t("closeSpace")}
               disabled={busy}
               onPress={() => onClose(space.id)}
               style={styles.button}
@@ -140,32 +179,23 @@ export function SpacesList({
           </View>
         );
       })}
-      <Pressable
-        accessibilityLabel="New space"
-        disabled={busy}
-        onPress={() => setCreating(true)}
-        style={[styles.row, { justifyContent: "center" }]}
-      >
-        <Icon name="Plus" size={16} color={theme.colors.foreground} />
-        <Text style={styles.name}>New space</Text>
-      </Pressable>
-      <Modal title="New space" open={creating} onOpenChange={setCreating}>
+      <Modal title={t("createSpace")} open={creating} onOpenChange={setCreating}>
         <Modal.Content>
           <TextInput
             style={styles.field}
             value={name}
             onChangeText={setName}
             onSubmitEditing={submitCreate}
-            placeholder="Space name"
+            placeholder={t("spaceName")}
             placeholderTextColor={theme.colors.foregroundMuted}
-            accessibilityLabel="Space name"
+            accessibilityLabel={t("spaceName")}
           />
           <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
             <Pressable onPress={() => setCreating(false)} style={styles.button}>
-              <Text style={styles.meta}>Cancel</Text>
+              <Text style={styles.meta}>{t("cancel")}</Text>
             </Pressable>
             <Pressable onPress={submitCreate} style={styles.action}>
-              <Text style={styles.actionText}>Create</Text>
+              <Text style={styles.actionText}>{t("create")}</Text>
             </Pressable>
           </View>
         </Modal.Content>

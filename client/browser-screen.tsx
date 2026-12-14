@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import {
   useRpc,
   useSubscription,
@@ -28,6 +28,7 @@ import { messages } from "./messages";
 import { Viewport, ViewportButton } from "./viewport";
 import { InputBar } from "./input-bar";
 import { SpacesList } from "./spaces-list";
+import { TabsModal } from "./tabs-modal";
 
 interface FrameState {
   dataBase64: string;
@@ -80,7 +81,10 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   const [busy, setBusy] = useState(false);
   const [available, setAvailable] = useState<boolean | null>(null);
   const [showSpaces, setShowSpaces] = useState(params.spaceId ? false : layout.compact);
+  const [showTabs, setShowTabs] = useState(false);
+  const [zoomReset, setZoomReset] = useState(0);
   const openGenerationRef = useRef(0);
+  const mobilePresetRef = useRef<Set<number>>(new Set());
 
   // Probe worker availability once on mount and when a space is opened.
   useEffect(() => {
@@ -93,7 +97,7 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
     return () => { cancelled = true; };
   }, [status, spaceId]);
 
-  // Summary subscription drives the "waiting for you" badge and auto-open.
+  // Summary subscription drives the waiting badge and the spaces fallback list.
   useSubscription(egoSummarySubscription, {}, (event) => {
     setSummary(event);
   });
@@ -177,6 +181,16 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
     setShowSpaces(false);
     void openSpace(parsedId);
   }, [params.spaceId, openSpace]);
+
+  // On compact layouts, default a freshly opened space to mobile emulation
+  // once, unless the user has already chosen desktop for that space.
+  useEffect(() => {
+    if (!layout.compact || spaceId === null || !targetId) return;
+    if (mobilePresetRef.current.has(spaceId)) return;
+    if (browser.emulation === "desktop") return;
+    mobilePresetRef.current.add(spaceId);
+    void emulation({ spaceId, targetId, preset: "mobile" }).catch(() => {});
+  }, [layout.compact, spaceId, targetId, browser.emulation, emulation]);
 
   const run = useCallback(async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -267,11 +281,17 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
 
   const handleEmulation = useCallback((preset: "desktop" | "mobile") => {
     if (spaceId === null) return;
+    mobilePresetRef.current.add(spaceId);
     void run(async () => {
       await emulation({ spaceId, targetId: targetId ?? undefined, preset });
       setBrowser((current) => ({ ...current, emulation: preset }));
     });
   }, [run, emulation, spaceId, targetId]);
+
+  const [dialogText, setDialogText] = useState("");
+  useEffect(() => {
+    setDialogText(browser.dialog?.defaultValue ?? "");
+  }, [browser.dialog]);
 
   const handleDialog = useCallback((action: "accept" | "dismiss", promptText?: string) => {
     if (spaceId === null || !targetId) return;
@@ -294,37 +314,30 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
       alignItems: "center" as const,
       gap: 6,
       paddingHorizontal: layout.compact ? 8 : 12,
-      paddingVertical: layout.compact ? 6 : 8,
+      height: 44,
+      flexShrink: 0,
       backgroundColor: theme.colors.surface1,
       borderBottomWidth: 1,
       borderBottomColor: theme.colors.border,
     },
-    title: { color: theme.colors.foreground, fontSize: 13, flex: 1 },
-    badge: {
-      backgroundColor: theme.colors.statusWarning,
-      borderRadius: 10,
-      paddingHorizontal: 8,
-      paddingVertical: 2,
-    },
-    badgeText: { color: theme.colors.surface0, fontSize: 11 },
-    tabs: {
-      flexDirection: "row" as const,
-      backgroundColor: theme.colors.surface1,
-      borderBottomWidth: 1,
-      borderBottomColor: theme.colors.border,
-    },
-    tab: {
-      maxWidth: 160,
-      paddingHorizontal: 10,
-      paddingVertical: layout.compact ? 5 : 7,
-      borderRightWidth: 1,
-      borderRightColor: theme.colors.border,
+    title: { color: theme.colors.foreground, fontSize: 14, fontWeight: "600" as const, flex: 1 },
+    tabPill: {
       flexDirection: "row" as const,
       alignItems: "center" as const,
-      gap: 6,
+      gap: 4,
+      paddingHorizontal: 9,
+      paddingVertical: 5,
+      borderRadius: 999,
+      backgroundColor: theme.colors.surface2,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
     },
-    tabActive: { backgroundColor: theme.colors.surface2 },
-    tabText: { color: theme.colors.foregroundMuted, fontSize: 12 },
+    donePill: {
+      paddingHorizontal: 12,
+      paddingVertical: 5,
+      borderRadius: 999,
+      backgroundColor: theme.colors.accent,
+    },
     dialog: {
       position: "absolute" as const,
       left: 0,
@@ -356,11 +369,6 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
     dialogButtonText: { color: theme.colors.accentForeground, fontSize: 12 },
   }), [theme, layout.compact]);
 
-  const [dialogText, setDialogText] = useState("");
-  useEffect(() => {
-    setDialogText(browser.dialog?.defaultValue ?? "");
-  }, [browser.dialog]);
-
   if (available === null) return <Loading />;
   if (available === false) {
     return (
@@ -382,46 +390,15 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
       ownership: "agentDelegatedToUser" as const,
     }));
 
-  return (
-    <View style={styles.screen}>
-      <View style={styles.header}>
-        <ViewportButton
-          icon="Layers"
-          label={t("spaces")}
-          theme={theme}
-          compact={layout.compact}
-          onPress={() => setShowSpaces((value) => !value)}
-        />
-        <Text style={styles.title} numberOfLines={1}>
-          {browser.title || t("title")}
-        </Text>
-        {summary && summary.waitingCount > 0 ? (
-          <View style={styles.badge}>
-            <Text style={styles.badgeText}>{summary.waitingCount}</Text>
-          </View>
-        ) : null}
-        {spaceId !== null && browser.controlled ? (
-          <ViewportButton
-            icon="Check"
-            label="Done"
-            theme={theme}
-            compact={layout.compact}
-            disabled={busy}
-            onPress={() => handleRelease(spaceId)}
-          />
-        ) : null}
-        <ViewportButton
-          icon="Plus"
-          label={t("newTab")}
-          theme={theme}
-          compact={layout.compact}
-          disabled={spaceId === null || busy}
-          onPress={handleNewTab}
-        />
-      </View>
-
-      {showSpaces ? (
-        <ScrollView style={{ maxHeight: 220 }}>
+  if (showSpaces || spaceId === null) {
+    return (
+      <View style={styles.screen}>
+        <View style={styles.header}>
+          <Text style={styles.title} numberOfLines={1}>
+            {t("spaces")}
+          </Text>
+        </View>
+        <View style={{ flex: 1 }}>
           <SpacesList
             theme={theme}
             compact={layout.compact}
@@ -434,37 +411,54 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
             onTake={handleTake}
             onRelease={handleRelease}
           />
-        </ScrollView>
-      ) : null}
+        </View>
+      </View>
+    );
+  }
 
-      {tabs.length > 0 ? (
-        <ScrollView horizontal style={styles.tabs} showsHorizontalScrollIndicator={false}>
-          {tabs.map((tab) => (
-            <View
-              key={tab.targetId}
-              style={[styles.tab, tab.targetId === targetId ? styles.tabActive : null]}
-            >
-              <Pressable onPress={() => handleTabPress(tab)} style={{ maxWidth: 120 }}>
-                <Text style={styles.tabText} numberOfLines={1}>
-                  {tab.title || tab.url}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityLabel={t("closeTab")}
-                onPress={() => handleTabClose(tab)}
-              >
-                <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            </View>
-          ))}
-        </ScrollView>
-      ) : null}
+  return (
+    <View style={styles.screen}>
+      <View style={styles.header}>
+        <ViewportButton
+          icon="Layers"
+          label={t("spaces")}
+          theme={theme}
+          compact={layout.compact}
+          onPress={() => setShowSpaces(true)}
+        />
+        <Text style={styles.title} numberOfLines={1}>
+          {browser.title || browser.url || t("title")}
+        </Text>
+        <Pressable
+          accessibilityLabel={t("tabs")}
+          onPress={() => setShowTabs(true)}
+          style={styles.tabPill}
+        >
+          <Icon name="Globe" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+            {`[${tabs.length}]`}
+          </Text>
+        </Pressable>
+        {browser.controlled ? (
+          <Pressable
+            accessibilityLabel={t("done")}
+            disabled={busy}
+            onPress={() => handleRelease(spaceId)}
+            style={[styles.donePill, { opacity: busy ? 0.5 : 1 }]}
+          >
+            <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+              {t("done")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
 
       <Viewport
         frame={frame}
         theme={theme}
         compact={layout.compact}
         controlled={browser.controlled}
+        resetKey={targetId ? `${targetId}:${zoomReset}` : undefined}
         onInput={handleInput}
       />
 
@@ -514,11 +508,25 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
         disabled={spaceId === null || busy || !browser.controlled}
         canGoBack={browser.canGoBack}
         canGoForward={browser.canGoForward}
+        currentUrl={browser.url}
+        emulation={browser.emulation}
         onNavigate={handleNavigate}
         onGo={handleGo}
         onInput={handleInput}
         onToggleEmulation={handleEmulation}
-        emulation={browser.emulation}
+        onNewTab={handleNewTab}
+        onResetZoom={() => setZoomReset((value) => value + 1)}
+      />
+
+      <TabsModal
+        visible={showTabs}
+        theme={theme}
+        tabs={tabs}
+        activeTargetId={targetId}
+        onClose={() => setShowTabs(false)}
+        onSelect={handleTabPress}
+        onCloseTab={handleTabClose}
+        onNewTab={handleNewTab}
       />
     </View>
   );
