@@ -336,7 +336,9 @@ export function createController(deps: ControllerDeps): EgoController {
           await deps.bridge.request("POST", "/cdp", {
             spaceId, targetId, method: "Input.dispatchMouseEvent",
             params: {
-              type: "mouseWheel", x: 0, y: 0,
+              // Anchor at the viewport centre so wheel scrolls hit the
+              // scrollable container under the user's focus, not the corner.
+              type: "mouseWheel", x: 200, y: 300,
               deltaX: event.deltaX, deltaY: event.deltaY,
             },
           });

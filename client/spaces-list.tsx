@@ -3,7 +3,7 @@ import { Pressable, Text, TextInput, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { messages } from "./messages";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { EgoTaskSpace } from "../shared/contracts";
 
 export interface SpacesListProps {
@@ -15,8 +15,6 @@ export interface SpacesListProps {
   onCreate(name: string): void;
   onSelect(spaceId: number): void;
   onClose(spaceId: number): void;
-  onTake(spaceId: number): void;
-  onRelease(spaceId: number): void;
 }
 
 function ownershipLabel(space: EgoTaskSpace, theme: PluginTheme) {
@@ -29,7 +27,7 @@ function ownershipLabel(space: EgoTaskSpace, theme: PluginTheme) {
   return { key: "ownedByAgent" as const, color: theme.colors.foregroundMuted };
 }
 
-/** Sidebar list of task spaces with create, take, release, and close actions. */
+/** Sidebar list of task spaces with create and close actions. */
 export function SpacesList({
   theme,
   compact,
@@ -39,8 +37,6 @@ export function SpacesList({
   onCreate,
   onSelect,
   onClose,
-  onTake,
-  onRelease,
 }: SpacesListProps) {
   const { t } = useTranslation(messages);
   const [creating, setCreating] = useState(false);
@@ -107,7 +103,7 @@ export function SpacesList({
   }), [theme, compact]);
 
   return (
-    <View style={styles.list} accessibilityLabel={t("spaces")}>
+    <ScrollView contentContainerStyle={styles.list} accessibilityLabel={t("spaces")}>
       <View style={styles.header}>
         <Text style={styles.title} numberOfLines={1}>{t("spaces")}</Text>
         <Pressable
@@ -149,25 +145,7 @@ export function SpacesList({
                 </Text>
               ) : null}
             </Pressable>
-            {space.ownership !== "agent" ? (
-              <Pressable
-                accessibilityLabel={t("takeControl")}
-                disabled={busy}
-                onPress={() => onTake(space.id)}
-                style={styles.button}
-              >
-                <Icon name="Hand" size={16} color={theme.colors.foreground} />
-              </Pressable>
-            ) : (
-              <Pressable
-                accessibilityLabel={t("releaseControl")}
-                disabled={busy}
-                onPress={() => onRelease(space.id)}
-                style={styles.button}
-              >
-                <Icon name="MousePointerClick" size={16} color={theme.colors.foreground} />
-              </Pressable>
-            )}
+            <Icon name="ChevronRight" size={16} color={theme.colors.foregroundMuted} />
             <Pressable
               accessibilityLabel={t("closeSpace")}
               disabled={busy}
@@ -200,6 +178,6 @@ export function SpacesList({
           </View>
         </Modal.Content>
       </Modal>
-    </View>
+    </ScrollView>
   );
 }

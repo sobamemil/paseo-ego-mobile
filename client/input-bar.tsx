@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useState } from "react";
-import { Modal, Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { EgoInputEvent } from "../shared/contracts";
 import { messages } from "./messages";
 
@@ -301,27 +301,9 @@ export function InputBar({
         </View>
       )}
 
-      <Modal visible={moreOpen} transparent animationType="fade" onRequestClose={() => setMoreOpen(false)}>
-        <Pressable
-          onPress={() => setMoreOpen(false)}
-          style={{
-            flex: 1,
-            backgroundColor: "rgba(0,0,0,0.45)",
-            justifyContent: "flex-end",
-            padding: 12,
-          }}
-        >
-          <Pressable
-            onPress={() => {}}
-            style={{
-              backgroundColor: theme.colors.surface1,
-              borderRadius: 14,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              padding: 12,
-              gap: 8,
-            }}
-          >
+      <Modal title={t("more")} open={moreOpen} onOpenChange={setMoreOpen}>
+        <Modal.Content>
+          <View style={{ gap: 8 }}>
             <Pressable
               onPress={() => {
                 setMoreOpen(false);
@@ -371,8 +353,8 @@ export function InputBar({
                 </Pressable>
               ))}
             </View>
-          </Pressable>
-        </Pressable>
+          </View>
+        </Modal.Content>
       </Modal>
     </View>
   );

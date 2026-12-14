@@ -189,6 +189,22 @@ test("input dispatches CDP mouse, text, key and dialog events", async () => {
   assert.equal((dialog?.body as { params?: { accept?: boolean } })?.params?.accept, true);
 });
 
+test("input wheel anchors at the viewport centre, not the corner", async () => {
+  const fake = fakeBridge();
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const result = await controller.input({
+    spaceId: 1, targetId: "t1", event: { kind: "wheel", deltaX: 0, deltaY: 120 },
+  });
+  assert.equal(result.ok, true);
+  const wheel = fake.calls.find((call) => (call.body as { params?: { type?: string } })?.params?.type === "mouseWheel");
+  assert.ok(wheel, "wheel dispatches a mouseWheel event");
+  const params = (wheel?.body as { params?: { x?: number; y?: number; deltaY?: number } }).params;
+  assert.equal(params?.x, 200);
+  assert.equal(params?.y, 300);
+  assert.equal(params?.deltaY, 120);
+});
+
 test("openStream multiplexes subscribers and closes the worker stream on last leave", async () => {
   const fake = fakeBridge();
   const controller = controllerWith(fake.bridge);

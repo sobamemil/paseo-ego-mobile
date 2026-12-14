@@ -79,10 +79,13 @@ export function FrameImage({
   };
 
   return (
-    <View style={{
-      flex: 1,
-      transform: zoom ? [{ translateX: zoom.x }, { translateY: zoom.y }, { scale: zoom.scale }] : undefined,
-    }}>
+    <View
+      pointerEvents="none"
+      style={{
+        flex: 1,
+        transform: zoom ? [{ translateX: zoom.x }, { translateY: zoom.y }, { scale: zoom.scale }] : undefined,
+      }}
+    >
       {([0, 1] as const).map((slot) => {
         const source = slots[slot];
         if (!source.uri) return null;

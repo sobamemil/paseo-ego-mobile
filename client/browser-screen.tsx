@@ -71,7 +71,7 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   const emulation = useRpc(egoEmulationRpc);
 
   const [spaceId, setSpaceId] = useState<number | null>(
-    params.spaceId ? Number(params.spaceId) : null,
+    params?.spaceId ? Number(params.spaceId) : null,
   );
   const [targetId, setTargetId] = useState<string | null>(null);
   const [tabs, setTabs] = useState<EgoTab[]>([]);
@@ -80,7 +80,7 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
   const [busy, setBusy] = useState(false);
   const [available, setAvailable] = useState<boolean | null>(null);
-  const [showSpaces, setShowSpaces] = useState(params.spaceId ? false : layout.compact);
+  const [showSpaces, setShowSpaces] = useState(params?.spaceId ? false : layout.compact);
   const [showTabs, setShowTabs] = useState(false);
   const [zoomReset, setZoomReset] = useState(0);
   const openGenerationRef = useRef(0);
@@ -104,12 +104,12 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
 
   const onStreamEvent = useCallback((event: EgoStreamEvent) => {
     if (event.type === "frame") {
-      setFrame({
+      setFrame((prev) => ({
         dataBase64: event.dataBase64,
         mimeType: event.mimeType,
-        width: event.width,
-        height: event.height,
-      });
+        width: event.width > 0 ? event.width : (prev?.width ?? 0),
+        height: event.height > 0 ? event.height : (prev?.height ?? 0),
+      }));
     } else if (event.type === "state") {
       setBrowser({
         url: event.url,
@@ -171,7 +171,7 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   }, [controlSpace, listTabs, toast]);
 
   useEffect(() => {
-    if (!params.spaceId) {
+    if (!params?.spaceId) {
       return;
     }
     const parsedId = Number(params.spaceId);
@@ -180,7 +180,7 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
     }
     setShowSpaces(false);
     void openSpace(parsedId);
-  }, [params.spaceId, openSpace]);
+  }, [params?.spaceId, openSpace]);
 
   // On compact layouts, default a freshly opened space to mobile emulation
   // once, unless the user has already chosen desktop for that space.
@@ -209,10 +209,6 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
       await openSpace(result.space.id);
     });
   }, [run, createSpace, openSpace]);
-
-  const handleTake = useCallback((id: number) => {
-    void openSpace(id);
-  }, [openSpace]);
 
   const handleRelease = useCallback((id: number) => {
     void run(async () => {
@@ -393,11 +389,6 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   if (showSpaces || spaceId === null) {
     return (
       <View style={styles.screen}>
-        <View style={styles.header}>
-          <Text style={styles.title} numberOfLines={1}>
-            {t("spaces")}
-          </Text>
-        </View>
         <View style={{ flex: 1 }}>
           <SpacesList
             theme={theme}
@@ -408,8 +399,6 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
             onCreate={handleCreate}
             onSelect={openSpace}
             onClose={handleClose}
-            onTake={handleTake}
-            onRelease={handleRelease}
           />
         </View>
       </View>
@@ -434,9 +423,9 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
           onPress={() => setShowTabs(true)}
           style={styles.tabPill}
         >
-          <Icon name="Globe" size={13} color={theme.colors.foregroundMuted} />
+          <Icon name="Copy" size={14} color={theme.colors.foregroundMuted} />
           <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-            {`[${tabs.length}]`}
+            {String(tabs.length)}
           </Text>
         </Pressable>
         {browser.controlled ? (

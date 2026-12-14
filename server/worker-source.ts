@@ -194,6 +194,10 @@ async function main() {
       res, sessionId: null, sequence: 0,
       attachAt: 0, lastFrameAt: 0,
       handler: null, settleTimer: null, stopping: false,
+      lastWidth: 0, lastHeight: 0,
+      emulation: (activeEmulations.get(key) && activeEmulations.get(key).preset) || null,
+      initialCaptured: false, settledSeq: 0, captureInFlight: false,
+      sendState: null, capture: null,
     };
     streams.set(key, stream);
 
@@ -231,6 +235,10 @@ async function main() {
     res.on("close", () => { stopStream(stream.key); });
     res.on("error", () => { stopStream(stream.key); });
     const pushFrame = (data, mimeType, width, height) => {
+      if (width > 0 && height > 0) {
+        stream.lastWidth = width;
+        stream.lastHeight = height;
+      }
       stream.sequence += 1;
       stream.lastFrameAt = Date.now();
       send({
@@ -238,20 +246,44 @@ async function main() {
         sequence: stream.sequence,
         mimeType: mimeType,
         dataBase64: data,
-        width: width || 0,
-        height: height || 0,
+        width: width > 0 ? width : stream.lastWidth,
+        height: height > 0 ? height : stream.lastHeight,
         capturedAt: stream.lastFrameAt,
       });
     };
-    const capture = () => sendCDP(spaceId, "Page.captureScreenshot", {
-      format, quality, fromSurface: true,
-    }, stream.sessionId).then((result) => {
-      if (result && typeof result.data === "string") {
-        pushFrame(result.data, format === "jpeg" ? "image/jpeg" : "image/webp",
-          (result.metadata && result.metadata.deviceWidth) || 0,
-          (result.metadata && result.metadata.deviceHeight) || 0);
+    const ensureViewportSize = async () => {
+      if (stream.lastWidth > 0 && stream.lastHeight > 0) return;
+      try {
+        const metrics = await sendCDP(spaceId, "Page.getLayoutMetrics", {}, stream.sessionId);
+        const viewport = (metrics && (metrics.cssLayoutViewport || metrics.layoutViewport)) || null;
+        if (viewport) {
+          const w = Number(viewport.clientWidth) || 0;
+          const h = Number(viewport.clientHeight) || 0;
+          if (w > 0) stream.lastWidth = w;
+          if (h > 0) stream.lastHeight = h;
+        }
+      } catch {}
+    };
+    const capture = async () => {
+      if (stream.captureInFlight) return;
+      stream.captureInFlight = true;
+      try {
+        await ensureViewportSize();
+        const result = await sendCDP(spaceId, "Page.captureScreenshot", {
+          format, quality, fromSurface: true,
+        }, stream.sessionId);
+        // Mark the sequence about to be pushed as settled so this very
+        // capture does not re-trigger another settle capture.
+        stream.settledSeq = stream.sequence + 1;
+        if (result && typeof result.data === "string") {
+          pushFrame(result.data, format === "jpeg" ? "image/jpeg" : "image/webp",
+            stream.lastWidth, stream.lastHeight);
+        }
+      } catch {
+      } finally {
+        stream.captureInFlight = false;
       }
-    }).catch(() => {});
+    };
 
     const sendState = () => sendCDP(spaceId, "Runtime.evaluate", {
       expression: "JSON.stringify({ href: location.href, title: document.title })",
@@ -279,6 +311,9 @@ async function main() {
           });
         });
     }).catch(() => {});
+
+    stream.sendState = sendState;
+    stream.capture = capture;
 
     stream.handler = (msg) => {
       if (!msg || msg.sessionId !== stream.sessionId) return;
@@ -322,14 +357,20 @@ async function main() {
         everyNthFrame: 1,
       }, stream.sessionId);
       sendState();
-      // Static-page crispness (G3): crisp capture when frames are absent.
+      // Static-page crispness (G3): one capture when frames are absent and
+      // one more after screencast activity settles; never spam captures.
       stream.settleTimer = setInterval(() => {
         if (stream.stopping) return;
         const now = Date.now();
-        const stale = stream.lastFrameAt === 0
-          ? now - stream.attachAt > SETTLE_FIRST_MS
-          : now - stream.lastFrameAt > SETTLE_AFTER_FRAME_MS;
-        if (stale) capture();
+        if (stream.lastFrameAt === 0 && !stream.initialCaptured
+            && now - stream.attachAt > SETTLE_FIRST_MS) {
+          stream.initialCaptured = true;
+          capture();
+        } else if (stream.lastFrameAt > 0 && stream.settledSeq < stream.sequence
+            && now - stream.lastFrameAt > SETTLE_AFTER_FRAME_MS) {
+          stream.settledSeq = stream.sequence;
+          capture();
+        }
       }, SETTLE_TICK_MS);
     } catch (err) {
       send({ type: "error", code: "attach", message: String((err && err.message) || err) });
@@ -593,10 +634,19 @@ async function main() {
       }
       if (method === "GET" && pathname === "/emulation") {
         const spaceId = parseSpaceId(url.searchParams.get("spaceId"));
-        const targetId = parseTargetId(url.searchParams.get("targetId"));
-        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
-        if (targetId === null) { sendJson(res, 400, { error: "invalid targetId" }); return; }
         const preset = url.searchParams.get("preset") || "desktop";
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        const targetId = parseTargetId(url.searchParams.get("targetId"));
+        // Space-wide desktop clear without targetId mirrors controller clearEmulation.
+        if (targetId === null) {
+          if (preset !== "desktop") { sendJson(res, 400, { error: "invalid targetId" }); return; }
+          await withSpace(spaceId, async () => {
+            await clearSpaceEmulationsUnlocked(spaceId);
+            return { status: 200, body: { ok: true, preset: "desktop" } };
+          });
+          sendJson(res, 200, { ok: true, preset: "desktop" });
+          return;
+        }
         const key = spaceId + ":" + targetId;
         const outcome = await withSpace(spaceId, async () => {
           const sessionId = await resolveTargetSessionUnlocked(spaceId, targetId);
@@ -608,10 +658,27 @@ async function main() {
               width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
             }, sessionId);
             activeEmulations.set(key, { spaceId, targetId, sessionId, preset: "mobile" });
+            const stream = streams.get(key);
+            if (stream) {
+              stream.emulation = "mobile";
+              stream.lastWidth = 390;
+              stream.lastHeight = 844;
+              stream.sendState();
+              stream.capture();
+            }
           } else {
             await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId)
               .catch(() => {});
             activeEmulations.delete(key);
+            const stream = streams.get(key);
+            if (stream) {
+              stream.emulation = "desktop";
+              // Reset so the next capture re-reads real CSS viewport dimensions.
+              stream.lastWidth = 0;
+              stream.lastHeight = 0;
+              stream.sendState();
+              stream.capture();
+            }
           }
           return { status: 200, body: { ok: true, preset } };
         });
