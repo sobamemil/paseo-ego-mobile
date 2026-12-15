@@ -9,8 +9,9 @@ import {
   type EgoFocusedInput, type EgoInputEvent, type EgoStreamEvent, type EgoSummaryEvent, type EgoTab,
 } from "../shared/contracts";
 import {
-  INITIAL_HYBRID_STATE, isQuickFillAvailable, reconcileFormSubmit, reconcileHybridForm,
-  resolveHybridMode, selectHybridMode, type HybridModeState, type HybridViewMode,
+  createInitialHybridState, INITIAL_HYBRID_STATE, isQuickFillAvailable, parseHybridModeParam,
+  reconcileFormSubmit, reconcileHybridForm, resolveHybridMode, selectHybridMode,
+  type HybridModeState, type HybridViewMode,
 } from "../shared/hybrid";
 import { BrowserHeader } from "./browser-header";
 import { DialogOverlay } from "./dialog-overlay";
@@ -55,6 +56,8 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   const [available, setAvailable] = useState<boolean | null>(null);
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
   const [spaceId, setSpaceId] = useState<number | null>(null);
+  const [initialMode, setInitialMode] = useState<HybridViewMode | null>(null);
+  const [modeRequestSeq, setModeRequestSeq] = useState(0);
   const [active, setActive] = useState<number | null>(null);
   useSubscription(egoSummarySubscription, {}, setSummary);
 
@@ -70,8 +73,12 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
 
   useEffect(() => {
     const id = Number(params?.spaceId);
-    if (params?.spaceId && Number.isSafeInteger(id) && id >= 0) { setSpaceId(id); }
-  }, [params?.spaceId]);
+    if (params?.spaceId && Number.isSafeInteger(id) && id >= 0) {
+      setSpaceId(id);
+      setInitialMode(parseHybridModeParam(params?.mode));
+      setModeRequestSeq((value) => value + 1);
+    }
+  }, [params]);
 
   if (available === null) { return <Loading />; }
   if (!available) {
@@ -84,8 +91,9 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   }
   if (spaceId !== null) {
     return (
-      <BrowserSession key={spaceId} spaceId={spaceId} theme={theme} layout={layout}
-        onBack={(controlled) => { setActive(controlled ? spaceId : null); setSpaceId(null); }} />
+      <BrowserSession key={spaceId} spaceId={spaceId} initialMode={initialMode}
+        initialModeSeq={modeRequestSeq} theme={theme} layout={layout}
+        onBack={(controlled) => { setActive(controlled ? spaceId : null); setSpaceId(null); setInitialMode(null); }} />
     );
   }
   if (!summary) { return <Loading />; }
@@ -94,9 +102,10 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   }));
   return (
     <SpacesList theme={theme} compact={layout.compact} spaces={spaces} activeSpaceId={active}
-      busy={busy} onSelect={setSpaceId}
+      busy={busy} onSelect={(id) => { setInitialMode(null); setSpaceId(id); }}
       onCreate={(name) => void run(async () => {
         const result = await createSpace({ name });
+        setInitialMode(null);
         setSpaceId(result.space.id);
       })}
       onClose={(id) => void run(async () => {
@@ -108,10 +117,12 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
 
 interface SessionProps extends Screen {
   spaceId: number;
+  initialMode: HybridViewMode | null;
+  initialModeSeq: number;
   onBack(controlled: boolean): void;
 }
 
-function BrowserSession({ spaceId, theme, layout, onBack }: SessionProps) {
+function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, onBack }: SessionProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const control = useRpc(egoSpaceControlRpc);
@@ -131,7 +142,7 @@ function BrowserSession({ spaceId, theme, layout, onBack }: SessionProps) {
   const [page, setPage] = useState<PageState | null>(null);
   const [focus, setFocus] = useState<EgoFocusedInput | null>(null);
   const [zoomReset, setZoomReset] = useState(0);
-  const [hybridState, setHybridState] = useState<HybridModeState>(INITIAL_HYBRID_STATE);
+  const [hybridState, setHybridState] = useState<HybridModeState>(() => createInitialHybridState(initialMode));
   const [updatedNoticeSignature, setUpdatedNoticeSignature] = useState<string | null>(null);
 
   const latestTap = useRef(0);
@@ -142,6 +153,16 @@ function BrowserSession({ spaceId, theme, layout, onBack }: SessionProps) {
   hybridStateRef.current = hybridState;
   const pageRef = useRef(page);
   pageRef.current = page;
+
+  useEffect(() => {
+    if (!initialMode) { return; }
+    const current = pageRef.current?.form ?? null;
+    setHybridState(
+      isQuickFillAvailable(current)
+        ? selectHybridMode(current, initialMode)
+        : createInitialHybridState(initialMode),
+    );
+  }, [initialMode, initialModeSeq]);
 
   const viewportEmulation = useViewportEmulation({
     spaceId, targetId, controlled, compact: layout.compact, keyboardVisible: keyboard.visible, emulate,
@@ -261,8 +282,13 @@ function BrowserSession({ spaceId, theme, layout, onBack }: SessionProps) {
         showModeToggle={showModeToggle} mode={activeMode} onModeChange={handleModeChange}
         onBack={() => onBack(controlled)} onTabs={() => setShowTabs(true)}
         onDone={() => void run(async () => {
-          const result = await control({ spaceId, action: "release", releaseMode: "restore" });
-          if (result.ok) { latestTap.current += 1; setFocus(null); setControlled(false); }
+          const result = await control({ spaceId, action: "release", releaseMode: "hand_to_agent" });
+          if (result.ok) {
+            latestTap.current += 1;
+            setFocus(null);
+            setControlled(false);
+            onBack(false);
+          }
         })} />
 
       <View style={{ flex: 1, position: "relative" }}>

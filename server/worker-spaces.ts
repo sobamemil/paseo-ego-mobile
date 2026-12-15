@@ -7,16 +7,23 @@ export const spaceRoutes = String.raw`
           sendJson(res, 502, { error: "space list unavailable" });
           return;
         }
-        const spaces = result.taskSpaces.map((space) => ({
-          id: Number(space.id),
-          name: String(space.name || ""),
-          ownership: String(space.ownership || "agent"),
-          profileId: space.profileId == null ? null : String(space.profileId),
-          profileName: space.profileName == null ? null : String(space.profileName),
-          recentTabTitles: Array.isArray(space.recentTabTitles)
-            ? space.recentTabTitles.map(String) : [],
-          pinned: Boolean(space.pinned),
-        }));
+        const spaces = result.taskSpaces.map((space) => {
+          const id = Number(space.id);
+          const rawOwnership = String(space.ownership || "agent");
+          const ownership = peekingSpaces.has(id) && rawOwnership === "agent"
+            ? "agentDelegatedToUser"
+            : rawOwnership;
+          return {
+            id,
+            name: String(space.name || ""),
+            ownership,
+            profileId: space.profileId == null ? null : String(space.profileId),
+            profileName: space.profileName == null ? null : String(space.profileName),
+            recentTabTitles: Array.isArray(space.recentTabTitles)
+              ? space.recentTabTitles.map(String) : [],
+            pinned: Boolean(space.pinned),
+          };
+        });
         sendJson(res, 200, { spaces });
         return;
       }
@@ -95,7 +102,7 @@ export const spaceRoutes = String.raw`
           const outcome = await withSpace(spaceId, async () => {
             await clearSpaceEmulationsUnlocked(spaceId);
             const space = await findSpace(spaceId);
-            const currentOwnership = space ? String(space.ownership || "agent") : "agent";
+            const currentOwnership = space && typeof space.ownership === "string" ? space.ownership : "";
             const original = originalOwnerships.get(spaceId) ?? currentOwnership;
             let result = null;
             if (releaseMode === "restore" && original === "agentDelegatedToUser") {
@@ -103,7 +110,9 @@ export const spaceRoutes = String.raw`
             } else if (releaseMode === "keep_user" || original === "user") {
               result = await ego.completeTaskSpace(spaceId);
             } else if (releaseMode === "hand_to_agent" || original === "agent") {
-              result = await ego.completeTaskSpace(spaceId);
+              if (currentOwnership === "agentDelegatedToUser") {
+                result = await ego.takeOverTaskSpace(spaceId);
+              }
             } else {
               result = await ego.handOffTaskSpace(spaceId);
             }

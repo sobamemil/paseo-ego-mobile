@@ -10,6 +10,18 @@ export interface HybridOverride {
 export interface HybridModeState {
   readonly activeSignature: string | null;
   readonly override: HybridOverride | null;
+  readonly pendingInitialMode?: HybridViewMode | null;
+}
+
+export type InlineReleaseMode = "hand_to_agent" | "restore";
+
+export interface InlineSubmitResolution {
+  readonly completed: boolean;
+  readonly releaseMode: InlineReleaseMode;
+  readonly shouldUpdateForm: boolean;
+  readonly nextForm: EgoFormSnapshot | null;
+  readonly nextUrl: string | null;
+  readonly updatedNoticeSignature: string | null;
 }
 
 export interface HybridReconcileResult {
@@ -23,6 +35,7 @@ export interface FormSubmitOutcome {
   readonly submitted: boolean;
   readonly form: EgoFormSnapshot | null;
   readonly url: string;
+  readonly completed?: boolean;
   readonly reason?: string;
 }
 
@@ -60,6 +73,24 @@ export const MAX_EMULATION_HEIGHT_PIXELS = 2400;
 export const EMULATION_RESIZE_THRESHOLD_PIXELS = 16;
 export const FLOATING_KEYBOARD_BOTTOM_THRESHOLD_PIXELS = 40;
 
+export function parseHybridModeParam(raw: string | undefined): HybridViewMode | null {
+  if (raw === "liveScreen" || raw === "quickFill") {
+    return raw;
+  }
+  return null;
+}
+
+export function createInitialHybridState(initialMode?: HybridViewMode | null): HybridModeState {
+  if (initialMode === "liveScreen" || initialMode === "quickFill") {
+    return {
+      activeSignature: null,
+      override: null,
+      pendingInitialMode: initialMode,
+    };
+  }
+  return INITIAL_HYBRID_STATE;
+}
+
 export function isQuickFillAvailable(
   form: EgoFormSnapshot | null | undefined,
 ): form is EgoFormSnapshot {
@@ -76,6 +107,9 @@ export function resolveHybridMode(
   if (state.override && state.override.signature === form.signature) {
     return state.override.mode;
   }
+  if (state.activeSignature === null && state.pendingInitialMode) {
+    return state.pendingInitialMode;
+  }
   return "quickFill";
 }
 
@@ -88,6 +122,13 @@ export function reconcileHybridForm(
   form: EgoFormSnapshot | null | undefined,
 ): HybridReconcileResult {
   if (!isQuickFillAvailable(form)) {
+    if (state.activeSignature === null && state.pendingInitialMode) {
+      return {
+        state,
+        mode: "liveScreen",
+        resetDrafts: false,
+      };
+    }
     return {
       state: INITIAL_HYBRID_STATE,
       mode: "liveScreen",
@@ -95,13 +136,16 @@ export function reconcileHybridForm(
     };
   }
   if (state.activeSignature !== form.signature) {
+    const appliedOverride = state.activeSignature === null && state.pendingInitialMode
+      ? { signature: form.signature, mode: state.pendingInitialMode }
+      : null;
     const nextState: HybridModeState = {
       activeSignature: form.signature,
-      override: null,
+      override: appliedOverride,
     };
     return {
       state: nextState,
-      mode: "quickFill",
+      mode: appliedOverride ? appliedOverride.mode : "quickFill",
       resetDrafts: true,
     };
   }
@@ -163,6 +207,57 @@ export function reconcileFormSubmit(
     nextForm: currentForm,
     nextUrl: null,
     nextHybridState: currentHybridState,
+    updatedNoticeSignature: null,
+  };
+}
+
+/**
+ * Resolve ownership release mode and local card state after an in-chat Quick Fill submit.
+ * Hands control back to the agent only when submit succeeded, left the auth form,
+ * and no OAuth or CAPTCHA challenge wall remains.
+ */
+export function resolveInlineFormSubmit(
+  currentForm: EgoFormSnapshot | null,
+  result: FormSubmitOutcome,
+): InlineSubmitResolution {
+  const leftAuthWithoutChallenge = !result.form
+    || (!result.form.isAuthForm && !result.form.hasOAuthOrCaptcha);
+  if (result.ok && leftAuthWithoutChallenge && result.completed !== false) {
+    return {
+      completed: true,
+      releaseMode: "hand_to_agent",
+      shouldUpdateForm: true,
+      nextForm: null,
+      nextUrl: result.url || null,
+      updatedNoticeSignature: null,
+    };
+  }
+  if (result.ok) {
+    return {
+      completed: false,
+      releaseMode: "restore",
+      shouldUpdateForm: true,
+      nextForm: result.form,
+      nextUrl: result.url || null,
+      updatedNoticeSignature: null,
+    };
+  }
+  if (result.reason === "form_changed") {
+    return {
+      completed: false,
+      releaseMode: "restore",
+      shouldUpdateForm: true,
+      nextForm: result.form,
+      nextUrl: result.url || null,
+      updatedNoticeSignature: isQuickFillAvailable(result.form) ? result.form.signature : null,
+    };
+  }
+  return {
+    completed: false,
+    releaseMode: "restore",
+    shouldUpdateForm: false,
+    nextForm: currentForm,
+    nextUrl: null,
     updatedNoticeSignature: null,
   };
 }

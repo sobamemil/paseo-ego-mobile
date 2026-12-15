@@ -209,7 +209,19 @@ test("form snapshot and form RPC schemas enforce kinds, field caps, and value bo
   assert.equal(stateWithForm.form?.fields[0].inputMode, "numeric");
 
   assert.equal(egoFormInspectRpc.input.safeParse({ spaceId: 1, targetId: "t1" }).success, true);
+  assert.equal(egoFormInspectRpc.input.safeParse({ spaceId: 1 }).success, true);
+  assert.equal(egoFormInspectRpc.input.safeParse({ spaceId: -1 }).success, false);
+  assert.equal(egoFormInspectRpc.input.safeParse({ spaceId: 1, targetId: "" }).success, false);
   assert.equal(egoFormInspectRpc.output.safeParse({ form: null }).success, true);
+  assert.equal(
+    egoFormInspectRpc.output.safeParse({
+      form: validSnapshot,
+      targetId: "t1",
+      url: "https://a.test/login",
+      title: "Login",
+    }).success,
+    true,
+  );
 
   const submitParsed = egoFormSubmitRpc.input.parse({
     spaceId: 1,
@@ -218,6 +230,37 @@ test("form snapshot and form RPC schemas enforce kinds, field caps, and value bo
     values: [{ id: "ego-field-0", value: "demo" }],
   });
   assert.equal(submitParsed.submit, true);
+  assert.equal(submitParsed.mode, "controlled");
+  assert.equal(
+    egoFormSubmitRpc.input.parse({
+      spaceId: 1,
+      targetId: "t1",
+      signature: "f1:abc",
+      values: [{ id: "ego-field-0", value: "demo" }],
+      mode: "inline",
+    }).mode,
+    "inline",
+  );
+  assert.equal(
+    egoFormSubmitRpc.input.safeParse({
+      spaceId: 1,
+      targetId: "t1",
+      signature: "f1:abc",
+      values: [{ id: "ego-field-0", value: "demo" }],
+      mode: "other",
+    }).success,
+    false,
+  );
+  assert.equal(
+    egoFormSubmitRpc.output.safeParse({
+      ok: true,
+      submitted: true,
+      form: null,
+      url: "https://a.test/home",
+      completed: true,
+    }).success,
+    true,
+  );
   assert.equal(
     egoFormSubmitRpc.input.safeParse({
       spaceId: 1,

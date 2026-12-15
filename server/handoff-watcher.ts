@@ -63,6 +63,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
   let running = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let polling: Promise<HandoffSummary | null> | null = null;
+  let repollRequested = false;
 
   function baseIntervalMs(): number {
     return Math.max(3, deps.settings().handoffPollSeconds) * 1000;
@@ -78,7 +79,10 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
   }
 
   async function pollOnce(): Promise<HandoffSummary | null> {
-    if (polling) return polling;
+    if (polling) {
+      repollRequested = true;
+      return polling;
+    }
     polling = (async () => {
       let spaces: EgoTaskSpace[];
       try { owners?.syncFromDisk(); } catch { /* retry before publishing */ }
@@ -157,6 +161,10 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
       return await polling;
     } finally {
       polling = null;
+      if (repollRequested) {
+        repollRequested = false;
+        void pollOnce();
+      }
     }
   }
 
@@ -168,6 +176,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
     },
     stop() {
       running = false;
+      repollRequested = false;
       if (timer) clearTimer(timer);
       timer = null;
     },

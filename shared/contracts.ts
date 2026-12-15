@@ -214,31 +214,36 @@ export const egoEmulationRpc = defineRpc({
 export const egoFormInspectRpc = defineRpc({
   name: "ego.form.inspect",
   input: z.object({
-    spaceId: z.number(),
-    targetId: z.string(),
+    spaceId: z.number().int().nonnegative(),
+    targetId: z.string().min(1).optional(),
   }),
   output: z.object({
     form: EgoFormSnapshotSchema.nullable(),
+    targetId: z.string().nullable().optional(),
+    url: z.string().optional(),
+    title: z.string().optional(),
   }),
 });
 
 export const egoFormSubmitRpc = defineRpc({
   name: "ego.form.submit",
   input: z.object({
-    spaceId: z.number(),
-    targetId: z.string(),
+    spaceId: z.number().int().nonnegative(),
+    targetId: z.string().min(1),
     signature: z.string().min(1),
     values: z.array(z.object({
       id: z.string(),
       value: z.string().max(1000),
     })).max(6),
     submit: z.boolean().default(true),
+    mode: z.enum(["controlled", "inline"]).default("controlled"),
   }),
   output: z.object({
     ok: z.boolean(),
     submitted: z.boolean(),
     form: EgoFormSnapshotSchema.nullable(),
     url: z.string(),
+    completed: z.boolean().optional(),
     reason: z.string().optional(),
   }),
 });

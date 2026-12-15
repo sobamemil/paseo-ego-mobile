@@ -47,10 +47,7 @@ interface HeaderProps {
 }
 
 const HTTPS_SCHEME_RE = /^https:\/\//i;
-const MODE_SEGMENTS = [
-  { mode: "quickFill", labelKey: "quickFill", icon: "KeyRound" },
-  { mode: "liveScreen", labelKey: "liveScreen", icon: "Monitor" },
-] as const;
+const ACTION_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
 
 export function BrowserHeader({
   theme, url, title, tabCount, controlled, busy, showModeToggle, mode,
@@ -61,83 +58,80 @@ export function BrowserHeader({
   const host = url ? hostnameFrom(url) : "";
   const isHttps = HTTPS_SCHEME_RE.test(url);
   const primaryLabel = host || title || t("connecting");
-  const subtitle = host && title && title !== host ? title : "";
+  const isQuickFill = mode === "quickFill";
 
   return (
-    <View style={{ backgroundColor: colors.surface1, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+    <View style={{
+      minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+      paddingVertical: 4, paddingHorizontal: 8, gap: 6, backgroundColor: colors.surface1,
+      borderBottomWidth: 1, borderBottomColor: colors.border, position: "relative",
+    }}>
       <View style={{
-        height: 44, flexDirection: "row", alignItems: "center", paddingLeft: 12, paddingRight: 6, gap: 4,
+        flex: isQuickFill ? 1 : undefined, minWidth: 0,
+        flexDirection: "row", alignItems: "center", gap: 4,
       }}>
-        <View style={{ flex: 1, gap: 1, paddingRight: 4 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            {isHttps && <Icon name="Lock" size={12} color={colors.foregroundMuted} />}
-            <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600", fontSize: 14, flexShrink: 1 }}>
+        <IconButton theme={theme} label={t("spaces")} icon="Layers" size={18} onPress={onBack} />
+        {isQuickFill ? (
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name={isHttps ? "Lock" : "Globe"} size={13}
+              color={isHttps ? colors.statusSuccess : colors.foregroundMuted} />
+            <Text numberOfLines={1} style={{
+              color: colors.foreground, fontWeight: "600", fontSize: 13, flexShrink: 1,
+            }}>
               {primaryLabel}
             </Text>
           </View>
-          {!!subtitle && (
-            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-              {subtitle}
-            </Text>
-          )}
-        </View>
-        <IconButton theme={theme} label={t("spaces")} icon="Layers" size={19} onPress={onBack} />
-        <Pressable accessibilityLabel={t("tabs") + " " + tabCount} accessibilityRole="button"
-          onPress={onTabs} style={{ width: 38, height: 40, alignItems: "center", justifyContent: "center" }}>
-          <View style={{
-            borderColor: colors.foreground, borderRadius: 6, borderWidth: 1.5,
-            minWidth: 23, height: 23, paddingHorizontal: 2, alignItems: "center", justifyContent: "center",
-          }}>
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>{tabCount}</Text>
-          </View>
-        </Pressable>
-        {controlled && (
-          <Pressable accessibilityRole="button" disabled={busy} onPress={onDone}
-            style={{ minWidth: 58, height: 40, justifyContent: "center", opacity: busy ? 0.5 : 1 }}>
+        ) : (
+          <Pressable accessibilityLabel={t("tabs") + " " + tabCount} accessibilityRole="button"
+            onPress={onTabs}
+            style={({ pressed }) => ({
+              width: 36, height: 36, alignItems: "center", justifyContent: "center",
+              opacity: pressed ? 0.55 : 1,
+            })}>
             <View style={{
-              backgroundColor: colors.accent, alignItems: "center",
-              paddingVertical: 7, paddingHorizontal: 12, borderRadius: 20,
+              borderColor: colors.foreground, borderRadius: 6, borderWidth: 1.5,
+              minWidth: 22, height: 22, paddingHorizontal: 3, alignItems: "center", justifyContent: "center",
             }}>
-              <Text style={{ fontSize: 14, color: colors.accentForeground, fontWeight: "600" }}>{t("done")}</Text>
+              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>{tabCount}</Text>
             </View>
           </Pressable>
         )}
       </View>
 
-      {showModeToggle && (
-        <View style={{ paddingHorizontal: 12, paddingBottom: 8, paddingTop: 2 }}>
-          <View
-            accessibilityRole="tablist"
-            style={{
-              flexDirection: "row", backgroundColor: colors.surface2, borderRadius: 10,
-              padding: 3, borderWidth: 1, borderColor: colors.border, gap: 3,
-            }}
-          >
-            {MODE_SEGMENTS.map((segment) => {
-              const selected = mode === segment.mode;
-              const foreground = selected ? colors.accentForeground : colors.foregroundMuted;
-              return (
-                <Pressable
-                  key={segment.mode}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected }}
-                  onPress={() => onModeChange(segment.mode)}
-                  style={{
-                    flex: 1, minHeight: 30, borderRadius: 8, flexDirection: "row",
-                    alignItems: "center", justifyContent: "center", gap: 6,
-                    backgroundColor: selected ? colors.accent : undefined,
-                  }}
-                >
-                  <Icon name={segment.icon} size={14} color={foreground} />
-                  <Text style={{ color: foreground, fontSize: 13, fontWeight: "600" }}>
-                    {t(segment.labelKey)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      )}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+        {(isQuickFill || showModeToggle) && (
+          <Pressable accessibilityRole="button" hitSlop={ACTION_HIT_SLOP}
+            onPress={() => onModeChange(isQuickFill ? "liveScreen" : "quickFill")}
+            style={({ pressed }) => ({
+              minHeight: 32, paddingVertical: 5, paddingHorizontal: 10, borderRadius: 16,
+              flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1,
+              backgroundColor: colors.surface2, borderWidth: 1, borderColor: colors.border,
+              opacity: pressed ? 0.6 : 1,
+            })}>
+            <Icon name={isQuickFill ? "Monitor" : "KeyRound"} size={13} color={colors.foreground} />
+            <Text numberOfLines={1} style={{
+              color: colors.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1,
+            }}>
+              {t(isQuickFill ? "liveScreen" : "quickFill")}
+            </Text>
+          </Pressable>
+        )}
+
+        {controlled && (
+          <Pressable accessibilityRole="button" disabled={busy} hitSlop={ACTION_HIT_SLOP} onPress={onDone}
+            style={({ pressed }) => ({
+              minHeight: 32, paddingVertical: 5, paddingHorizontal: 12, borderRadius: 16,
+              backgroundColor: colors.accent, alignItems: "center", justifyContent: "center",
+              flexShrink: 1, opacity: busy ? 0.5 : pressed ? 0.75 : 1,
+            })}>
+            <Text numberOfLines={1} style={{
+              fontSize: 13, color: colors.accentForeground, fontWeight: "600", flexShrink: 1,
+            }}>
+              {t("done")}
+            </Text>
+          </Pressable>
+        )}
+      </View>
 
       {busy && <View style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: 2, backgroundColor: colors.accent }} />}
     </View>

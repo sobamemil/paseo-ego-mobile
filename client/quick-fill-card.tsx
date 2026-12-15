@@ -11,15 +11,19 @@ import type { EgoFormField, EgoFormFieldKind, EgoFormSnapshot } from "../shared/
 import { IconButton } from "./browser-header";
 import { messages } from "./messages";
 
+export type QuickFillVariant = "screen" | "inline";
+
 export interface QuickFillSubmitResult {
   readonly ok: boolean;
   readonly submitted: boolean;
   readonly form: EgoFormSnapshot | null;
   readonly url: string;
+  readonly completed?: boolean;
   readonly reason?: string;
 }
 
 export interface QuickFillCardProps {
+  variant?: QuickFillVariant;
   theme: PluginTheme;
   url: string;
   title: string;
@@ -46,6 +50,8 @@ const FIELD_HINTS: Readonly<Record<EgoFormFieldKind, FieldHintConfig>> = {
 const NO_FEEDBACK: FeedbackState = { kind: "none" };
 const HTTPS_SCHEME_RE = /^https:\/\//i;
 const CARD_MAX_WIDTH_PIXELS = 440;
+const INLINE_MAX_HEIGHT_PIXELS = 360;
+const INLINE_SWITCH_HIT_SLOP = { top: 8, bottom: 8, left: 6, right: 6 } as const;
 
 function resolveKeyboardType(field: EgoFormField): TextInputProps["keyboardType"] {
   if (field.kind === "otp") { return field.inputMode === "numeric" ? "number-pad" : "default"; }
@@ -53,12 +59,14 @@ function resolveKeyboardType(field: EgoFormField): TextInputProps["keyboardType"
 }
 
 export function QuickFillCard({
-  theme, url, title, form, disabled, initialNotice, onClearNotice, onSubmit, onSwitchToLiveScreen,
+  variant = "screen", theme, url, title, form, disabled, initialNotice, onClearNotice, onSubmit, onSwitchToLiveScreen,
 }: QuickFillCardProps) {
   const { t } = useTranslation(messages);
   const colors = theme.colors;
+  const isInline = variant === "inline";
   const inputRefs = useRef<Record<string, TextInput | null>>({});
   const submittingRef = useRef(false);
+  const lastSignatureRef = useRef(form.signature);
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
@@ -69,10 +77,13 @@ export function QuickFillCard({
   function clearDrafts() { setValues({}); setRevealed({}); }
 
   useEffect(() => {
-    submittingRef.current = false;
-    clearDrafts();
-    setFeedback(NO_FEEDBACK);
-  }, [form.signature]);
+    if (lastSignatureRef.current !== form.signature) {
+      lastSignatureRef.current = form.signature;
+      submittingRef.current = false;
+      clearDrafts();
+      setFeedback(initialNotice ? { kind: "updated", message: initialNotice } : NO_FEEDBACK);
+    }
+  }, [form.signature, initialNotice]);
 
   useEffect(() => {
     if (initialNotice) { setFeedback({ kind: "updated", message: initialNotice }); }
@@ -114,122 +125,160 @@ export function QuickFillCard({
     }
   }
 
-  return (
-    <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1, backgroundColor: colors.surface0 }}
-      contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 16, paddingVertical: 18, alignItems: "center" }}>
-      <View style={{ width: "100%", maxWidth: CARD_MAX_WIDTH_PIXELS, gap: 14 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
-          <Icon name={isHttps ? "Lock" : "Globe"} size={14}
-            color={isHttps ? colors.statusSuccess : colors.foregroundMuted} />
-          <View style={{ flex: 1, gap: 1 }}>
-            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>
-              {domain || title}
+  const cardBody = (
+    <View style={{ padding: isInline ? 12 : 16, gap: isInline ? 10 : 14 }}>
+      {isInline && (
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name={isHttps ? "Lock" : "Globe"} size={13}
+              color={isHttps ? colors.statusSuccess : colors.foregroundMuted} />
+            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
+              {domain || title || t("title")}
             </Text>
-            {!!title && title !== domain && (
-              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>{title}</Text>
-            )}
           </View>
-        </View>
-
-        <View style={{
-          backgroundColor: colors.surface1, borderRadius: 16, borderWidth: 1,
-          borderColor: colors.border, padding: 16, gap: 14,
-        }}>
-          {form.fields.map((field, index) => {
-            const isPassword = field.kind === "password";
-            const isLast = index === form.fields.length - 1;
-            const hints = FIELD_HINTS[field.kind];
-            const isRevealed = Boolean(revealed[field.id]);
-            return (
-              <View key={field.id} style={{ gap: 6 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
-                    {field.label}
-                  </Text>
-                  {field.hasValue && (
-                    <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                      {t("fieldPrefilled")}
-                    </Text>
-                  )}
-                </View>
-                <View style={{
-                  flexDirection: "row", alignItems: "center", minHeight: 46, borderRadius: 12,
-                  backgroundColor: colors.surface2, borderWidth: 1, borderColor: colors.border,
-                  paddingLeft: 12, paddingRight: isPassword ? 4 : 12,
-                }}>
-                  <TextInput
-                    ref={(node) => { inputRefs.current[field.id] = node; }}
-                    value={values[field.id] ?? ""} placeholder={field.placeholder ?? field.label}
-                    onChangeText={(text) => setValues((prev) => ({ ...prev, [field.id]: text }))}
-                    placeholderTextColor={colors.foregroundMuted} accessibilityLabel={field.label}
-                    editable={!disabled && !submitting} secureTextEntry={isPassword && !isRevealed}
-                    autoCapitalize="none" autoCorrect={false} spellCheck={false}
-                    textContentType={hints.textContentType} autoComplete={hints.autoComplete}
-                    keyboardType={resolveKeyboardType(field)} returnKeyType={isLast ? "go" : "next"}
-                    submitBehavior={isLast ? "blurAndSubmit" : "submit"}
-                    onSubmitEditing={() => {
-                      if (isLast) { void handleSubmit(); return; }
-                      const nextField = form.fields[index + 1];
-                      if (nextField) { inputRefs.current[nextField.id]?.focus(); }
-                    }}
-                    style={{ flex: 1, color: colors.foreground, fontSize: 16, paddingVertical: 10 }}
-                  />
-                  {isPassword && (
-                    <IconButton theme={theme} icon={isRevealed ? "EyeOff" : "Eye"} size={18}
-                      label={t(isRevealed ? "hideText" : "showText")} disabled={disabled || submitting}
-                      onPress={() => setRevealed((prev) => ({ ...prev, [field.id]: !prev[field.id] }))} />
-                  )}
-                </View>
-              </View>
-            );
-          })}
-
-          {feedback.kind !== "none" && (
-            <View style={{
-              borderRadius: 12, padding: 12, gap: 8, backgroundColor: colors.surface2, borderWidth: 1,
-              borderColor: feedback.kind === "failed" ? colors.statusDanger : colors.statusWarning,
-            }}>
-              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                <Icon name="AlertCircle" size={16}
-                  color={feedback.kind === "failed" ? colors.statusDanger : colors.statusWarning} />
-                <Text style={{ flex: 1, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>
-                  {feedback.message}
-                </Text>
-              </View>
-              <Pressable accessibilityRole="button" onPress={onSwitchToLiveScreen}
-                style={({ pressed }) => ({
-                  alignSelf: "flex-start", paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8,
-                  backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
-                  opacity: pressed ? 0.6 : 1,
-                })}>
-                <Text style={{ color: colors.accent, fontSize: 13, fontWeight: "600" }}>{t("checkOnScreen")}</Text>
-              </Pressable>
-            </View>
-          )}
-
-          <Pressable accessibilityRole="button" disabled={!canSubmit} onPress={() => void handleSubmit()}
+          <Pressable accessibilityRole="button" disabled={submitting} hitSlop={INLINE_SWITCH_HIT_SLOP}
+            onPress={onSwitchToLiveScreen}
             style={({ pressed }) => ({
-              minHeight: 48, borderRadius: 12, backgroundColor: colors.accent,
-              flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8,
-              opacity: !canSubmit ? 0.45 : pressed ? 0.8 : 1,
+              flexDirection: "row", alignItems: "center", gap: 4, minHeight: 28,
+              paddingHorizontal: 10, borderRadius: 14, backgroundColor: colors.surface2,
+              borderWidth: 1, borderColor: colors.border,
+              opacity: submitting ? 0.45 : pressed ? 0.6 : 1,
             })}>
-            {submitting && <ActivityIndicator size="small" color={colors.accentForeground} />}
-            <Text style={{ color: colors.accentForeground, fontSize: 16, fontWeight: "600" }}>
-              {submitting ? t("quickFillSubmitting") : (form.submitLabel || t("quickFillSubmit"))}
-            </Text>
+            <Icon name="Monitor" size={12} color={colors.foreground} />
+            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{t("liveScreen")}</Text>
           </Pressable>
         </View>
+      )}
 
-        <Pressable accessibilityRole="button" onPress={onSwitchToLiveScreen}
-          style={({ pressed }) => ({
-            minHeight: 44, alignItems: "center", justifyContent: "center",
-            flexDirection: "row", gap: 6, opacity: pressed ? 0.6 : 1,
-          })}>
-          <Icon name="Monitor" size={15} color={colors.foregroundMuted} />
-          <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
-            {form.hasOAuthOrCaptcha ? t("switchForOAuthOrCaptcha") : t("switchToLiveScreen")}
+      {form.fields.map((field, index) => {
+        const isPassword = field.kind === "password";
+        const isLast = index === form.fields.length - 1;
+        const hints = FIELD_HINTS[field.kind];
+        const isRevealed = Boolean(revealed[field.id]);
+        return (
+          <View key={field.id} style={{ gap: isInline ? 4 : 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text numberOfLines={1} style={{
+                color: colors.foreground, fontSize: isInline ? 12 : 13, fontWeight: "600", flexShrink: 1,
+              }}>
+                {field.label}
+              </Text>
+              {field.hasValue && (
+                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  {t("fieldPrefilled")}
+                </Text>
+              )}
+            </View>
+            <View style={{
+              flexDirection: "row", alignItems: "center", minHeight: isInline ? 40 : 46,
+              borderRadius: isInline ? 10 : 12, backgroundColor: colors.surface2,
+              borderWidth: 1, borderColor: colors.border,
+              paddingLeft: isInline ? 10 : 12, paddingRight: isPassword ? 4 : (isInline ? 10 : 12),
+            }}>
+              <TextInput
+                ref={(node) => { inputRefs.current[field.id] = node; }}
+                value={values[field.id] ?? ""} placeholder={field.placeholder ?? field.label}
+                onChangeText={(text) => setValues((prev) => ({ ...prev, [field.id]: text }))}
+                placeholderTextColor={colors.foregroundMuted} accessibilityLabel={field.label}
+                editable={!disabled && !submitting} secureTextEntry={isPassword && !isRevealed}
+                autoCapitalize="none" autoCorrect={false} spellCheck={false}
+                textContentType={hints.textContentType} autoComplete={hints.autoComplete}
+                keyboardType={resolveKeyboardType(field)} returnKeyType={isLast ? "go" : "next"}
+                submitBehavior={isLast ? "blurAndSubmit" : "submit"}
+                onSubmitEditing={() => {
+                  if (isLast) { void handleSubmit(); return; }
+                  const nextField = form.fields[index + 1];
+                  if (nextField) { inputRefs.current[nextField.id]?.focus(); }
+                }}
+                style={{
+                  flex: 1, color: colors.foreground,
+                  fontSize: isInline ? 15 : 16, paddingVertical: isInline ? 8 : 10,
+                }}
+              />
+              {isPassword && (
+                <IconButton theme={theme} icon={isRevealed ? "EyeOff" : "Eye"} size={18}
+                  label={t(isRevealed ? "hideText" : "showText")} disabled={disabled || submitting}
+                  onPress={() => setRevealed((prev) => ({ ...prev, [field.id]: !prev[field.id] }))} />
+              )}
+            </View>
+          </View>
+        );
+      })}
+
+      {feedback.kind !== "none" && (
+        <View style={{
+          borderRadius: isInline ? 10 : 12, padding: isInline ? 10 : 12, gap: 8,
+          backgroundColor: colors.surface2, borderWidth: 1,
+          borderColor: feedback.kind === "failed" ? colors.statusDanger : colors.statusWarning,
+        }}>
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <Icon name="AlertCircle" size={15}
+              color={feedback.kind === "failed" ? colors.statusDanger : colors.statusWarning} />
+            <Text style={{ flex: 1, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>
+              {feedback.message}
+            </Text>
+          </View>
+          <Pressable accessibilityRole="button" disabled={submitting} onPress={onSwitchToLiveScreen}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8,
+              backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
+              opacity: submitting ? 0.45 : pressed ? 0.6 : 1,
+            })}>
+            <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>{t("checkOnScreen")}</Text>
+          </Pressable>
+        </View>
+      )}
+
+      <Pressable accessibilityRole="button" disabled={!canSubmit} onPress={() => void handleSubmit()}
+        style={({ pressed }) => ({
+          minHeight: isInline ? 42 : 48, borderRadius: isInline ? 10 : 12, backgroundColor: colors.accent,
+          flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8,
+          opacity: !canSubmit ? 0.45 : pressed ? 0.8 : 1,
+        })}>
+        {submitting && <ActivityIndicator size="small" color={colors.accentForeground} />}
+        <Text style={{ color: colors.accentForeground, fontSize: isInline ? 15 : 16, fontWeight: "600" }}>
+          {submitting ? t("quickFillSubmitting") : (form.submitLabel || t("quickFillSubmit"))}
+        </Text>
+      </Pressable>
+
+      {isInline && form.hasOAuthOrCaptcha && (
+        <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>
+          {t("switchForOAuthOrCaptcha")}
+        </Text>
+      )}
+    </View>
+  );
+
+  if (isInline) {
+    return (
+      <View style={{
+        backgroundColor: colors.surface1, borderRadius: 14, borderWidth: 1,
+        borderColor: colors.border, overflow: "hidden",
+      }}>
+        <View style={{ height: 2, backgroundColor: colors.accent }} />
+        <ScrollView keyboardShouldPersistTaps="handled" bounces={false}
+          style={{ maxHeight: INLINE_MAX_HEIGHT_PIXELS }}>
+          {cardBody}
+        </ScrollView>
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1, backgroundColor: colors.surface0 }}
+      contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 16, paddingVertical: 16, alignItems: "center" }}>
+      <View style={{ width: "100%", maxWidth: CARD_MAX_WIDTH_PIXELS, gap: 12 }}>
+        <View style={{
+          backgroundColor: colors.surface1, borderRadius: 16, borderWidth: 1, borderColor: colors.border,
+        }}>
+          {cardBody}
+        </View>
+
+        {form.hasOAuthOrCaptcha && (
+          <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>
+            {t("switchForOAuthOrCaptcha")}
           </Text>
-        </Pressable>
+        )}
       </View>
     </ScrollView>
   );

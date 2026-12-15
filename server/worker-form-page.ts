@@ -243,6 +243,7 @@ export const pageFormCore = String.raw`
     const groups = new Map();
     const groupOrder = [];
     let hasOAuthOrCaptcha = false;
+    let hasCaptchaChallenge = false;
 
     function ensureGroup(formElement) {
       const key = formElement || "__detached__";
@@ -267,14 +268,20 @@ export const pageFormCore = String.raw`
         if (isSubtreeSkipped(el)) continue;
         const tag = String(el.tagName || "").toUpperCase();
 
-        if (!hasOAuthOrCaptcha) {
+        if (!hasCaptchaChallenge) {
           if (tag === "IFRAME") {
             const iframeHint = [readAttr(el, "src"), readAttr(el, "title"), readAttr(el, "name")].join(" ");
-            if (CAPTCHA_HINT_RE.test(iframeHint)) hasOAuthOrCaptcha = true;
+            if (CAPTCHA_HINT_RE.test(iframeHint) && !isElementHidden(el)) {
+              hasOAuthOrCaptcha = true;
+              hasCaptchaChallenge = true;
+            }
           } else {
             const captchaHint = [String(el.id || ""), typeof el.className === "string" ? el.className : ""].join(" ");
             if (readAttr(el, "data-sitekey") || CAPTCHA_HINT_RE.test(captchaHint)) {
-              if (!isElementHidden(el)) hasOAuthOrCaptcha = true;
+              if (!isElementHidden(el)) {
+                hasOAuthOrCaptcha = true;
+                hasCaptchaChallenge = true;
+              }
             }
           }
         }
@@ -413,6 +420,22 @@ export const pageFormCore = String.raw`
       if (!best || candidate.score > best.score) {
         best = candidate;
       }
+    }
+    if (!best && (hasCaptchaChallenge || (hasOAuthOrCaptcha && LOGIN_HINT_RE.test(pathname + " " + pageTitle)))) {
+      const sigInput = [origin, pathname, "1", "challenge-wall"].join("\n");
+      return {
+        score: 100,
+        formEl: null,
+        inputs: [],
+        submitEl: null,
+        snapshot: {
+          signature: hashSignature(sigInput),
+          isAuthForm: true,
+          fields: [],
+          submitLabel: null,
+          hasOAuthOrCaptcha: true,
+        },
+      };
     }
     return best;
   }

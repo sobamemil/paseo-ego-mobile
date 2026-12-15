@@ -31,6 +31,17 @@ interface CdpCall {
   sessionId?: string | null;
 }
 
+interface FakeSpace {
+  id: number;
+  name: string;
+  ownership: "agent" | "agentDelegatedToUser" | "user";
+}
+
+interface FakeEgoState {
+  spaces: FakeSpace[];
+  egoCalls: string[];
+}
+
 interface FakeWorker {
   child: ChildProcess;
   dir: string;
@@ -41,6 +52,10 @@ interface FakeWorker {
   emitFrame(data: string, metadata?: Record<string, unknown>): void;
   emitCdpEvent(method: string, params?: Record<string, unknown>): void;
   setPage(scenario: string): Promise<void>;
+  setSpaces(spaces: FakeSpace[]): Promise<void>;
+  readEgoState(): Promise<FakeEgoState>;
+  failCdp(method: string | null): Promise<void>;
+  failEgo(method: string | null, times?: number): Promise<void>;
   readSubmitted(): Promise<unknown>;
   hold(method: string): Promise<void>;
   release(method: string): Promise<void>;
@@ -72,6 +87,11 @@ const callsPath = ${JSON.stringify(callsPath)};
 let shot = 0;
 let focused = null;
 let blocked = null;
+let failingCdpMethod = null;
+let failingEgoMethod = null;
+let failingEgoRemaining = 0;
+let fakeSpaces = [{ id: 1, name: "space", ownership: "agent" }];
+let egoCalls = [];
 const heldMethods = new Set();
 const heldResponses = new Map();
 let pageState = {
@@ -442,6 +462,68 @@ function loadScenario(name) {
     pageState.body = makeEl("body", {}, [makeEl("div", {}, [emailInput])]);
     return;
   }
+  if (name === "login-to-2fa") {
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "login-to-2fa", user: user.value, pw: pw.value };
+        pageState.location = { href: "https://auth.example.test/2fa", origin: "https://auth.example.test", pathname: "/2fa" };
+        pageState.title = "Two-factor verification";
+        const otp = makeEl("input", {
+          id: "otp", type: "text", name: "otp",
+          attrs: { autocomplete: "one-time-code", inputmode: "numeric" },
+        });
+        pageState.body = makeEl("body", {}, [
+          makeEl("form", {}, [otp, makeEl("button", { type: "submit", textContent: "Verify" })]),
+        ]);
+      },
+    });
+    pageState.location = { href: "https://auth.example.test/login", origin: "https://auth.example.test", pathname: "/login" };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [user, pw, btn])]);
+    return;
+  }
+  if (name === "login-stayed") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "login-stayed", pw: pw.value };
+      },
+    });
+    pageState.location = { href: "https://auth.example.test/login", origin: "https://auth.example.test", pathname: "/login" };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [pw, btn])]);
+    return;
+  }
+  if (name === "login-to-captcha-wall") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "login-to-captcha-wall", pw: pw.value };
+        pageState.location = { href: "https://auth.example.test/challenge", origin: "https://auth.example.test", pathname: "/challenge" };
+        pageState.title = "Just a moment";
+        pageState.body = makeEl("body", {}, [
+          makeEl("iframe", { attrs: { src: "https://challenges.cloudflare.com/turnstile" } }),
+        ]);
+      },
+    });
+    pageState.location = { href: "https://auth.example.test/login", origin: "https://auth.example.test", pathname: "/login" };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [pw, btn])]);
+    return;
+  }
+  if (name === "captcha-wall") {
+    pageState.location = { href: "https://app.example.test/verify", origin: "https://app.example.test", pathname: "/verify" };
+    pageState.title = "Verify you are human";
+    pageState.body = makeEl("body", {}, [
+      makeEl("div", { className: "cf-turnstile", attrs: { "data-sitekey": "site-key" } }),
+    ]);
+    return;
+  }
   pageState.location = { href: "https://example.test/", origin: "https://example.test", pathname: "/" };
   pageState.title = "Tab";
   pageState.body = makeEl("body", {}, []);
@@ -461,12 +543,55 @@ function field(x) {
   return { shadowRoot: { activeElement: { shadowRoot: { activeElement: element } } } };
 }
 globalThis.ego = {
-  async useTaskSpace() {},
+  async useTaskSpace(id) {
+    egoCalls.push("useTaskSpace:" + id);
+    const space = fakeSpaces.find((entry) => entry.id === Number(id));
+    if (space && space.ownership !== "agent") {
+      throw new Error("EGO_OWNERSHIP_REQUIRED");
+    }
+  },
   async listTabs() {
+    egoCalls.push("listTabs");
     return { tabs: [{ targetId: "t1", title: "Tab", url: "https://example.test/", active: true }] };
   },
   async listTaskSpaces() {
-    return { taskSpaces: [{ id: 1, name: "space", ownership: "agent" }] };
+    return { taskSpaces: fakeSpaces.map((entry) => ({ ...entry })) };
+  },
+  async takeOverTaskSpace(id) {
+    egoCalls.push("takeOverTaskSpace:" + id);
+    if (failingEgoMethod === "takeOverTaskSpace" && failingEgoRemaining > 0) {
+      failingEgoRemaining -= 1;
+      return { error_code: "EGO_OWNERSHIP_CONFLICT" };
+    }
+    const space = fakeSpaces.find((entry) => entry.id === Number(id));
+    if (!space) return { error_code: "EGO_TASK_SPACE_NOT_FOUND" };
+    space.ownership = "agent";
+    return { ok: true };
+  },
+  async handOffTaskSpace(id) {
+    egoCalls.push("handOffTaskSpace:" + id);
+    if (failingEgoMethod === "handOffTaskSpace" && failingEgoRemaining > 0) {
+      failingEgoRemaining -= 1;
+      return { error_code: "EGO_TRANSIENT_ERROR" };
+    }
+    const space = fakeSpaces.find((entry) => entry.id === Number(id));
+    if (!space) return { error_code: "EGO_TASK_SPACE_NOT_FOUND" };
+    space.ownership = "agentDelegatedToUser";
+    return { ok: true };
+  },
+  async claimTaskSpace(id) {
+    egoCalls.push("claimTaskSpace:" + id);
+    const space = fakeSpaces.find((entry) => entry.id === Number(id));
+    if (!space) return { error_code: "EGO_TASK_SPACE_NOT_FOUND" };
+    space.ownership = "agent";
+    return { ok: true };
+  },
+  async completeTaskSpace(id) {
+    egoCalls.push("completeTaskSpace:" + id);
+    const space = fakeSpaces.find((entry) => entry.id === Number(id));
+    if (!space) return { error_code: "EGO_TASK_SPACE_NOT_FOUND" };
+    space.ownership = "user";
+    return { ok: true };
   },
   async getBrowserVersion() { return { currentVersion: "0.6.5" }; },
   async createTaskSpace(name) { return { id: 2, name: String(name) }; },
@@ -479,6 +604,13 @@ globalThis.ego = {
       method: msg.method, params: msg.params || {}, sessionId: msg.sessionId ?? null,
     }) + "\\n");
     queueMicrotask(() => {
+      if (failingCdpMethod && msg.method === failingCdpMethod) {
+        globalThis.ego.onCDPMessage({
+          id: msg.id,
+          error: { message: "CDP_FORCED_FAILURE_SECRET_DO_NOT_LEAK" },
+        });
+        return;
+      }
       let result = {};
       if (msg.method === "Target.attachToTarget") result = { sessionId: "sess-1" };
       else if (msg.method === "Page.getLayoutMetrics") {
@@ -588,6 +720,19 @@ process.stdin.on("data", (chunk) => {
     } else if (cmd.cmd === "setPage") {
       loadScenario(cmd.scenario);
       process.stdout.write("PAGE_ACK:" + cmd.scenario + "\\n");
+    } else if (cmd.cmd === "setSpaces") {
+      fakeSpaces = Array.isArray(cmd.spaces) ? cmd.spaces.map((entry) => ({ ...entry })) : [];
+      egoCalls = [];
+      process.stdout.write("SPACES_ACK\\n");
+    } else if (cmd.cmd === "readEgoState") {
+      process.stdout.write("EGO_STATE:" + JSON.stringify({ spaces: fakeSpaces, egoCalls }) + "\\n");
+    } else if (cmd.cmd === "failCdp") {
+      failingCdpMethod = cmd.method || null;
+      process.stdout.write("FAIL_CDP_ACK\\n");
+    } else if (cmd.cmd === "failEgo") {
+      failingEgoMethod = cmd.method || null;
+      failingEgoRemaining = Number(cmd.times || 0);
+      process.stdout.write("FAIL_EGO_ACK\\n");
     } else if (cmd.cmd === "readSubmitted") {
       process.stdout.write("SUBMITTED:" + JSON.stringify(pageState.lastSubmission) + "\\n");
     } else if (cmd.cmd === "hold") {
@@ -661,6 +806,36 @@ export async function spawnFakeWorker(): Promise<FakeWorker> {
       const before = stdout.length;
       child.stdin!.write(JSON.stringify({ cmd: "setPage", scenario }) + "\n");
       await waitFor(() => stdout.slice(before).includes(marker), 5000, "page ack " + scenario);
+    },
+    async setSpaces(spaces: FakeSpace[]) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "setSpaces", spaces }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("SPACES_ACK\n"), 5000, "spaces ack");
+    },
+    async readEgoState(): Promise<FakeEgoState> {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "readEgoState" }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("EGO_STATE:"), 5000, "read ego state");
+      const chunk = stdout.slice(before);
+      const line = chunk.split("\n").find((entry) => entry.startsWith("EGO_STATE:")) ?? 'EGO_STATE:{"spaces":[],"egoCalls":[]}';
+      return z.object({
+        spaces: z.array(z.object({
+          id: z.number(),
+          name: z.string(),
+          ownership: z.enum(["agent", "agentDelegatedToUser", "user"]),
+        })),
+        egoCalls: z.array(z.string()),
+      }).parse(JSON.parse(line.slice("EGO_STATE:".length)));
+    },
+    async failCdp(method: string | null) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "failCdp", method }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("FAIL_CDP_ACK\n"), 5000, "fail cdp ack");
+    },
+    async failEgo(method: string | null, times = 1) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "failEgo", method, times }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("FAIL_EGO_ACK\n"), 5000, "fail ego ack");
     },
     async readSubmitted() {
       const before = stdout.length;

@@ -149,13 +149,14 @@ export const cdpSource = String.raw`
     void err;
   };
 
-  function sendCDP(spaceId, method, params, sessionId) {
+  function sendCDP(spaceId, method, params, sessionId, timeoutMs) {
     return new Promise((resolve, reject) => {
       const id = nextId++;
+      const effectiveTimeout = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : CDP_TIMEOUT_MS;
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error("CDP timeout: " + method));
-      }, CDP_TIMEOUT_MS);
+      }, effectiveTimeout);
       pending.set(id, { resolve, reject, timer });
       const obj = { id, method, params: params || {} };
       if (sessionId !== undefined && sessionId !== null) obj.sessionId = sessionId;

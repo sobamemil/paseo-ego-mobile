@@ -10,7 +10,7 @@ import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "./worker-source";
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.equal(WORKER_SCRIPT_VERSION, 3);
+  assert.equal(WORKER_SCRIPT_VERSION, 4);
   assert.ok(script.length > 1000);
 });
 
@@ -641,4 +641,349 @@ test("SSE stream verifies target ownership and ignores subframe Page.frameNaviga
   worker.emitCdpEvent("Page.frameNavigated", { frame: { id: "sub-1", parentId: "main-1" } });
   await sleep(150);
   assert.equal(events.filter((event) => event.type === "state").length, statesBefore, "subframe navigation ignored");
+});
+
+test("POST /form/inspect without targetId atomically peeks waiting spaces and restores ownership even when CDP throws", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("hn-login");
+  await worker.setSpaces([{ id: 1, name: "waiting-login", ownership: "agentDelegatedToUser" }]);
+
+  // Hold Runtime.evaluate briefly to prove GET /spaces masks the transient takeover during peek.
+  await worker.hold("Runtime.evaluate");
+  const peekPromise = worker.request("POST", "/form/inspect", { spaceId: 1 });
+  await waitFor(() => worker.count("Runtime.evaluate") >= 1, 5000, "peek Runtime.evaluate in flight");
+
+  const midSpaces = await worker.request("GET", "/spaces");
+  assert.equal(midSpaces.status, 200);
+  assert.equal(
+    (midSpaces.body as { spaces: Array<{ id: number; ownership: string }> }).spaces[0].ownership,
+    "agentDelegatedToUser",
+    "GET /spaces keeps logical waiting ownership during atomic peek",
+  );
+
+  await worker.release("Runtime.evaluate");
+  const peeked = await peekPromise;
+  assert.equal(peeked.status, 200);
+  const serialized = JSON.stringify(peeked.body);
+  assert.equal(serialized.includes("SECRET_PREFILLED_USER"), false, "never leaks input value");
+  assert.equal(serialized.includes("SECRET_COOKIE"), false, "never leaks cookies");
+
+  const peekBody = peeked.body as {
+    form: { isAuthForm: boolean; submitLabel: string | null; fields: Array<{ kind: string }> } | null;
+    targetId: string | null;
+    url: string;
+    title: string;
+  };
+  assert.ok(peekBody.form);
+  assert.equal(peekBody.form.isAuthForm, true);
+  assert.equal(peekBody.form.submitLabel, "login");
+  assert.equal(peekBody.form.fields.length, 2);
+  assert.equal(peekBody.targetId, "t1");
+  assert.equal(peekBody.url, "https://news.ycombinator.com/login");
+  assert.equal(peekBody.title, "Login");
+
+  const egoState = await worker.readEgoState();
+  assert.deepEqual(egoState.egoCalls, [
+    "takeOverTaskSpace:1",
+    "useTaskSpace:1",
+    "listTabs",
+    "handOffTaskSpace:1",
+  ]);
+  assert.equal(egoState.spaces[0].ownership, "agentDelegatedToUser");
+  assert.ok(worker.count("Target.detachFromTarget") >= 1, "detaches ephemeral peek session");
+
+  // Even if CDP throws during Target.attachToTarget, finally MUST restore agentDelegatedToUser.
+  await worker.setSpaces([{ id: 1, name: "waiting-login", ownership: "agentDelegatedToUser" }]);
+  await worker.failCdp("Target.attachToTarget");
+  const failedPeek = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(failedPeek.status, 200);
+  assert.equal((failedPeek.body as { form: unknown }).form, null);
+  assert.equal(JSON.stringify(failedPeek.body).includes("CDP_FORCED_FAILURE"), false, "never leaks raw CDP error");
+
+  const afterFailure = await worker.readEgoState();
+  assert.deepEqual(afterFailure.egoCalls, [
+    "takeOverTaskSpace:1",
+    "useTaskSpace:1",
+    "listTabs",
+    "handOffTaskSpace:1",
+  ]);
+  assert.equal(afterFailure.spaces[0].ownership, "agentDelegatedToUser", "ownership restored after CDP failure");
+});
+
+test("POST /form/inspect without targetId refuses user-owned spaces, inspects agent spaces directly, and returns 404 for unknown spaces", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("hn-login");
+  await worker.setSpaces([
+    { id: 1, name: "agent-space", ownership: "agent" },
+    { id: 2, name: "private-user-space", ownership: "user" },
+  ]);
+
+  // Refuses private user-owned space without calling claim/takeOver/useTaskSpace or CDP.
+  const cdpBefore = worker.calls().length;
+  const userPeek = await worker.request("POST", "/form/inspect", { spaceId: 2 });
+  assert.equal(userPeek.status, 200);
+  assert.deepEqual(userPeek.body, { form: null, targetId: null });
+  assert.equal(worker.calls().length, cdpBefore, "never runs CDP on user-owned space");
+
+  const stateAfterUserPeek = await worker.readEgoState();
+  assert.deepEqual(stateAfterUserPeek.egoCalls, [], "never touches ownership or tabs on user-owned space");
+  assert.equal(stateAfterUserPeek.spaces[1].ownership, "user");
+
+  // Agent-owned space inspects directly without touching takeOver/handOff.
+  const agentPeek = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(agentPeek.status, 200);
+  const agentBody = agentPeek.body as { form: { isAuthForm: boolean } | null; targetId: string | null; url: string; title: string };
+  assert.equal(agentBody.form?.isAuthForm, true);
+  assert.equal(agentBody.targetId, "t1");
+  assert.equal(agentBody.url, "https://news.ycombinator.com/login");
+  assert.equal(agentBody.title, "Login");
+
+  const stateAfterAgentPeek = await worker.readEgoState();
+  assert.deepEqual(stateAfterAgentPeek.egoCalls, ["useTaskSpace:1", "listTabs"]);
+  assert.equal(stateAfterAgentPeek.spaces[0].ownership, "agent");
+
+  // Unknown space returns 404.
+  const missing = await worker.request("POST", "/form/inspect", { spaceId: 99 });
+  assert.equal(missing.status, 404);
+
+  // Explicit targetId path stays backward compatible and returns targetId, url, and title.
+  const explicit = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(explicit.status, 200);
+  const explicitBody = explicit.body as { form: { isAuthForm: boolean } | null; targetId: string; url: string; title: string };
+  assert.equal(explicitBody.form?.isAuthForm, true);
+  assert.equal(explicitBody.targetId, "t1");
+  assert.equal(explicitBody.url, "https://news.ycombinator.com/login");
+  assert.equal(explicitBody.title, "Login");
+});
+
+test("POST /space/control release transitions ownership accurately for restore, hand_to_agent, keep_user, and user-owned spaces", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. agentDelegatedToUser + restore -> handOffTaskSpace -> agentDelegatedToUser
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  await worker.request("POST", "/space/control", { spaceId: 1, action: "take" });
+  const restored = await worker.request("POST", "/space/control", { spaceId: 1, action: "release", releaseMode: "restore" });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(restored.body, { ok: true, ownership: "agentDelegatedToUser" });
+  assert.deepEqual((await worker.readEgoState()).egoCalls, ["takeOverTaskSpace:1", "handOffTaskSpace:1"]);
+
+  // 2. agentDelegatedToUser + hand_to_agent -> keeps agent ownership (NEVER calls completeTaskSpace)
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  await worker.request("POST", "/space/control", { spaceId: 1, action: "take" });
+  const handed = await worker.request("POST", "/space/control", { spaceId: 1, action: "release", releaseMode: "hand_to_agent" });
+  assert.equal(handed.status, 200);
+  assert.deepEqual(handed.body, { ok: true, ownership: "agent" });
+  const handedState = await worker.readEgoState();
+  assert.deepEqual(handedState.egoCalls, ["takeOverTaskSpace:1"]);
+  assert.equal(handedState.spaces[0].ownership, "agent");
+
+  // 3. agentDelegatedToUser + keep_user -> completeTaskSpace -> user
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  await worker.request("POST", "/space/control", { spaceId: 1, action: "take" });
+  const kept = await worker.request("POST", "/space/control", { spaceId: 1, action: "release", releaseMode: "keep_user" });
+  assert.equal(kept.status, 200);
+  assert.deepEqual(kept.body, { ok: true, ownership: "user" });
+  assert.deepEqual((await worker.readEgoState()).egoCalls, ["takeOverTaskSpace:1", "completeTaskSpace:1"]);
+
+  // 4. user-owned space + hand_to_agent -> restores user via completeTaskSpace
+  await worker.setSpaces([{ id: 2, name: "personal", ownership: "user" }]);
+  await worker.request("POST", "/space/control", { spaceId: 2, action: "take" });
+  const userDone = await worker.request("POST", "/space/control", { spaceId: 2, action: "release", releaseMode: "hand_to_agent" });
+  assert.equal(userDone.status, 200);
+  assert.deepEqual(userDone.body, { ok: true, ownership: "user" });
+  assert.deepEqual((await worker.readEgoState()).egoCalls, ["claimTaskSpace:2", "completeTaskSpace:2"]);
+
+  // 5. agent-owned space + restore -> stays agent (never calls completeTaskSpace)
+  await worker.setSpaces([{ id: 3, name: "agent", ownership: "agent" }]);
+  await worker.request("POST", "/space/control", { spaceId: 3, action: "take" });
+  const agentDone = await worker.request("POST", "/space/control", { spaceId: 3, action: "release", releaseMode: "restore" });
+  assert.equal(agentDone.status, 200);
+  assert.deepEqual(agentDone.body, { ok: true, ownership: "agent" });
+  assert.deepEqual((await worker.readEgoState()).egoCalls, []);
+});
+
+test("atomic inline POST /form/submit completes to agent, restores on 2FA/stayed/CAPTCHA/errors, retries handOff, and cleans peekingSpaces", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. Successful inline login leaves ownership as agent and detaches ephemeral CDP session.
+  await worker.setPage("hn-login");
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  const peek1 = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const sig1 = (peek1.body as { form: { signature: string } }).form.signature;
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  const detachesBefore = worker.count("Target.detachFromTarget");
+  const okSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig1,
+    values: [{ id: "ego-field-0", value: "alice" }, { id: "ego-field-1", value: "pw" }],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal(okSubmit.status, 200);
+  const okBody = okSubmit.body as { ok: boolean; submitted: boolean; completed: boolean; form: unknown; url: string };
+  assert.equal(okBody.ok, true);
+  assert.equal(okBody.submitted, true);
+  assert.equal(okBody.completed, true);
+  assert.equal(okBody.form, null);
+  assert.equal(okBody.url, "https://news.ycombinator.com/news");
+  const okState = await worker.readEgoState();
+  assert.equal(okState.spaces[0].ownership, "agent", "completed inline submit hands space to agent");
+  assert.equal(okState.egoCalls.includes("handOffTaskSpace:1"), false);
+  assert.equal(okState.egoCalls.includes("completeTaskSpace:1"), false);
+  assert.equal(worker.count("Target.detachFromTarget"), detachesBefore + 1, "detaches ephemeral session");
+
+  // 2. 2FA transition returns completed: false, returns OTP form, and restores agentDelegatedToUser even if first handOff fails.
+  await worker.setPage("login-to-2fa");
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  const peek2 = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const sig2 = (peek2.body as { form: { signature: string } }).form.signature;
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  await worker.failEgo("handOffTaskSpace", 1);
+  const otpSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig2,
+    values: [{ id: "ego-field-0", value: "alice" }, { id: "ego-field-1", value: "pw" }],
+    submit: true,
+    mode: "inline",
+  });
+  const otpBody = otpSubmit.body as {
+    ok: boolean; completed: boolean; form: { isAuthForm: boolean; fields: Array<{ kind: string }> } | null;
+  };
+  assert.equal(otpBody.ok, true);
+  assert.equal(otpBody.completed, false);
+  assert.equal(otpBody.form?.isAuthForm, true);
+  assert.equal(otpBody.form?.fields[0].kind, "otp");
+  const otpState = await worker.readEgoState();
+  assert.equal(otpState.spaces[0].ownership, "agentDelegatedToUser", "restores waiting after handOff retry");
+  assert.equal(otpState.egoCalls.filter((call) => call === "handOffTaskSpace:1").length, 2, "retried handOff once");
+
+  // 3. Stayed on form restores agentDelegatedToUser.
+  await worker.setPage("login-stayed");
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  const peek3 = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const sig3 = (peek3.body as { form: { signature: string } }).form.signature;
+  const stayedSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig3,
+    values: [{ id: "ego-field-0", value: "wrong" }],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal((stayedSubmit.body as { ok: boolean; completed: boolean }).ok, true);
+  assert.equal((stayedSubmit.body as { ok: boolean; completed: boolean }).completed, false);
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+
+  // 4. CAPTCHA-only wall with 0 inputs does NOT complete and restores agentDelegatedToUser.
+  await worker.setPage("login-to-captcha-wall");
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  const peek4 = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const sig4 = (peek4.body as { form: { signature: string } }).form.signature;
+  const captchaSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig4,
+    values: [{ id: "ego-field-0", value: "pw" }],
+    submit: true,
+    mode: "inline",
+  });
+  const captchaBody = captchaSubmit.body as {
+    ok: boolean; completed: boolean; form: { isAuthForm: boolean; fields: unknown[]; hasOAuthOrCaptcha: boolean } | null;
+  };
+  assert.equal(captchaBody.ok, true);
+  assert.equal(captchaBody.completed, false, "CAPTCHA wall with 0 inputs never hands back to agent");
+  assert.equal(captchaBody.form?.isAuthForm, true);
+  assert.deepEqual(captchaBody.form?.fields, []);
+  assert.equal(captchaBody.form?.hasOAuthOrCaptcha, true);
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+
+  // Standalone CAPTCHA wall inspect emits empty auth snapshot with hasOAuthOrCaptcha: true.
+  await worker.setPage("captcha-wall");
+  const wallInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const wallForm = (wallInspect.body as {
+    form: { isAuthForm: boolean; fields: unknown[]; hasOAuthOrCaptcha: boolean } | null;
+  }).form;
+  assert.ok(wallForm);
+  assert.equal(wallForm.isAuthForm, true);
+  assert.deepEqual(wallForm.fields, []);
+  assert.equal(wallForm.hasOAuthOrCaptcha, true);
+
+  // 5. takeOverTaskSpace error cleans up peekingSpaces and never leaves stale ownership masking.
+  await worker.setPage("hn-login");
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agentDelegatedToUser" }]);
+  await worker.failEgo("takeOverTaskSpace", 1);
+  const failedTake = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig1,
+    values: [{ id: "ego-field-1", value: "pw" }],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal((failedTake.body as { ok: boolean; reason?: string }).ok, false);
+  assert.equal((failedTake.body as { ok: boolean; reason?: string }).reason, "takeover_failed");
+  // Flip space to agent externally and verify GET /spaces is not masked by leaked peekingSpaces.
+  await worker.setSpaces([{ id: 1, name: "waiting", ownership: "agent" }]);
+  const spacesAfter = await worker.request("GET", "/spaces");
+  assert.equal((spacesAfter.body as { spaces: Array<{ ownership: string }> }).spaces[0].ownership, "agent");
+
+  // 6. Inline submit refuses user-owned space without touching ownership or CDP.
+  await worker.setSpaces([{ id: 2, name: "personal", ownership: "user" }]);
+  const cdpBeforeUser = worker.calls().length;
+  const refusedUser = await worker.request("POST", "/form/submit", {
+    spaceId: 2,
+    targetId: "t1",
+    signature: sig1,
+    values: [{ id: "ego-field-1", value: "pw" }],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal((refusedUser.body as { ok: boolean; reason?: string }).ok, false);
+  assert.equal((refusedUser.body as { ok: boolean; reason?: string }).reason, "space_not_waiting");
+  assert.equal(worker.calls().length, cdpBeforeUser);
+});
+
+test("streamless form submit/inspect detaches ephemeral sessions without detaching a live SSE stream session", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("hn-login");
+  await worker.setSpaces([{ id: 1, name: "agent", ownership: "agent" }]);
+
+  // Streamless explicit-targetId inspect detaches its ephemeral session.
+  const detachBeforeInspect = worker.count("Target.detachFromTarget");
+  const inspectRes = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const sig = (inspectRes.body as { form: { signature: string } }).form.signature;
+  assert.equal(worker.count("Target.detachFromTarget"), detachBeforeInspect + 1);
+
+  // Streamless controlled submit detaches its ephemeral session.
+  const detachBeforeSubmit = worker.count("Target.detachFromTarget");
+  await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig,
+    values: [{ id: "ego-field-0", value: "alice" }, { id: "ego-field-1", value: "pw" }],
+    submit: true,
+    mode: "controlled",
+  });
+  assert.equal(worker.count("Target.detachFromTarget"), detachBeforeSubmit + 1);
+
+  // With an active SSE stream, inspect reuses the stream session and NEVER detaches it.
+  await worker.setPage("hn-login");
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(() => events.some((event) => event.type === "state"), 5000, "live stream state");
+  const detachBeforeLive = worker.count("Target.detachFromTarget");
+  await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(worker.count("Target.detachFromTarget"), detachBeforeLive, "never detaches live SSE stream session");
 });

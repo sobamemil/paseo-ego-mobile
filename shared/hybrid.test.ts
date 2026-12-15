@@ -4,13 +4,16 @@ import type { EgoFormSnapshot } from "./contracts";
 import {
   clampEmulationSize,
   computeKeyboardOverlap,
+  createInitialHybridState,
   DEFAULT_MOBILE_HEIGHT_PIXELS,
   DEFAULT_MOBILE_WIDTH_PIXELS,
   INITIAL_HYBRID_STATE,
   isQuickFillAvailable,
+  parseHybridModeParam,
   reconcileFormSubmit,
   reconcileHybridForm,
   resolveHybridMode,
+  resolveInlineFormSubmit,
   selectHybridMode,
   shouldUpdateEmulationSize,
 } from "./hybrid";
@@ -191,4 +194,118 @@ test("reconcileFormSubmit preserves active form on transient failures and lifts 
   assert.equal(loggedIn.nextUrl, "https://a.test/home");
   assert.deepEqual(loggedIn.nextHybridState, INITIAL_HYBRID_STATE);
   assert.equal(loggedIn.updatedNoticeSignature, null);
+});
+
+test("params.mode === liveScreen starts in liveScreen even on an auth form while keeping Quick Fill toggleable", () => {
+  assert.equal(parseHybridModeParam("liveScreen"), "liveScreen");
+  assert.equal(parseHybridModeParam("quickFill"), "quickFill");
+  assert.equal(parseHybridModeParam("other"), null);
+  assert.equal(parseHybridModeParam(undefined), null);
+
+  const initial = createInitialHybridState(parseHybridModeParam("liveScreen"));
+  assert.equal(resolveHybridMode(initial, LOGIN_FORM), "liveScreen");
+  assert.equal(isQuickFillAvailable(LOGIN_FORM), true);
+
+  // An initial state event before the form loads does not lose the liveScreen override.
+  const beforeForm = reconcileHybridForm(initial, null);
+  assert.equal(beforeForm.mode, "liveScreen");
+  assert.equal(beforeForm.resetDrafts, false);
+
+  // When the auth form arrives, liveScreen is preserved and scoped to that form signature.
+  const onForm = reconcileHybridForm(beforeForm.state, LOGIN_FORM);
+  assert.equal(onForm.mode, "liveScreen");
+  assert.equal(onForm.state.activeSignature, LOGIN_FORM.signature);
+  assert.deepEqual(onForm.state.override, { signature: LOGIN_FORM.signature, mode: "liveScreen" });
+
+  // Same-signature updates keep liveScreen.
+  const updatedSame = reconcileHybridForm(onForm.state, {
+    ...LOGIN_FORM,
+    fields: LOGIN_FORM.fields.map((field) => ({ ...field, hasValue: true })),
+  });
+  assert.equal(updatedSame.mode, "liveScreen");
+
+  // User can still switch explicitly to quickFill via the header chip.
+  const switched = selectHybridMode(LOGIN_FORM, "quickFill");
+  assert.equal(resolveHybridMode(switched, LOGIN_FORM), "quickFill");
+
+  // A subsequent new auth step (for example 2FA OTP) resets the consumed initial override.
+  const otpStep = reconcileHybridForm(updatedSame.state, OTP_FORM);
+  assert.equal(otpStep.mode, "quickFill");
+  assert.equal(otpStep.state.activeSignature, OTP_FORM.signature);
+  assert.equal(otpStep.state.override, null);
+});
+
+test("resolveInlineFormSubmit hands back to agent only on completed login and restores otherwise", () => {
+  // Leaving the auth form (null or non-auth page) completes handoff.
+  const doneNull = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true, submitted: true, form: null, url: "https://a.test/home",
+  });
+  assert.equal(doneNull.completed, true);
+  assert.equal(doneNull.releaseMode, "hand_to_agent");
+  assert.equal(doneNull.shouldUpdateForm, true);
+  assert.equal(doneNull.nextForm, null);
+
+  const doneSearch = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true, submitted: true, form: SEARCH_FORM, url: "https://a.test/search",
+  });
+  assert.equal(doneSearch.completed, true);
+  assert.equal(doneSearch.releaseMode, "hand_to_agent");
+  assert.equal(doneSearch.nextForm, null);
+
+  // Advancing to a 2FA / OTP step keeps space in waiting and switches card to the OTP form.
+  const otp = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true, submitted: true, form: OTP_FORM, url: "https://a.test/2fa",
+  });
+  assert.equal(otp.completed, false);
+  assert.equal(otp.releaseMode, "restore");
+  assert.equal(otp.shouldUpdateForm, true);
+  assert.equal(otp.nextForm, OTP_FORM);
+  assert.equal(otp.nextUrl, "https://a.test/2fa");
+  assert.equal(otp.updatedNoticeSignature, null);
+
+  // Staying on the same login form (for example wrong password) restores waiting state.
+  const stayed = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true, submitted: true, form: LOGIN_FORM, url: "https://a.test/login",
+  });
+  assert.equal(stayed.completed, false);
+  assert.equal(stayed.releaseMode, "restore");
+  assert.equal(stayed.nextForm, LOGIN_FORM);
+
+  // Landing on an OAuth/CAPTCHA-only auth form never hands back to the agent prematurely.
+  const captchaWall = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true, submitted: true, form: EMPTY_AUTH_FORM, url: "https://a.test/challenge",
+  });
+  assert.equal(captchaWall.completed, false);
+  assert.equal(captchaWall.releaseMode, "restore");
+  assert.equal(captchaWall.shouldUpdateForm, true);
+  assert.equal(captchaWall.nextForm, EMPTY_AUTH_FORM);
+
+  // Even a non-auth search form paired with a CAPTCHA challenge never completes prematurely.
+  const searchWithCaptcha = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true,
+    submitted: true,
+    form: { ...SEARCH_FORM, hasOAuthOrCaptcha: true },
+    url: "https://a.test/challenge",
+  });
+  assert.equal(searchWithCaptcha.completed, false);
+  assert.equal(searchWithCaptcha.releaseMode, "restore");
+
+  // form_changed updates the form with a signature-scoped notice and restores waiting state.
+  const changed = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: false, submitted: false, form: OTP_FORM, url: "https://a.test/2fa", reason: "form_changed",
+  });
+  assert.equal(changed.completed, false);
+  assert.equal(changed.releaseMode, "restore");
+  assert.equal(changed.shouldUpdateForm, true);
+  assert.equal(changed.nextForm, OTP_FORM);
+  assert.equal(changed.updatedNoticeSignature, OTP_FORM.signature);
+
+  // Transient failures preserve the current form and restore waiting state.
+  const failed = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed",
+  });
+  assert.equal(failed.completed, false);
+  assert.equal(failed.releaseMode, "restore");
+  assert.equal(failed.shouldUpdateForm, false);
+  assert.equal(failed.nextForm, LOGIN_FORM);
 });

@@ -1,37 +1,225 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useSubscription, useTranslation, type PluginChatFooterItemProps } from "@getpaseo/plugin/client";
-import { egoSummarySubscription, type EgoSummaryEvent } from "../shared/contracts";
-import { selectBannerSpace } from "../shared/browser";
+import {
+  useRpc, useSubscription, useTranslation, type PluginChatFooterItemProps,
+} from "@getpaseo/plugin/client";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { hostnameFrom, selectBannerSpace } from "../shared/browser";
+import {
+  egoFormInspectRpc, egoFormSubmitRpc, egoSummarySubscription,
+  type EgoFormSnapshot, type EgoSummaryEvent,
+} from "../shared/contracts";
+import { isQuickFillAvailable, resolveInlineFormSubmit } from "../shared/hybrid";
 import { messages } from "./messages";
+import { QuickFillCard, type QuickFillSubmitResult } from "./quick-fill-card";
+
+type BannerSpace = NonNullable<ReturnType<typeof selectBannerSpace>>;
+
+interface InspectedSpace {
+  readonly spaceId: number;
+  readonly targetId: string | null;
+  readonly form: EgoFormSnapshot | null;
+  readonly url: string;
+  readonly title: string;
+}
+
+const HTTPS_SCHEME_RE = /^https:\/\//i;
+const RETAINED_SPACE_TIMEOUT_MS = 3000;
 
 export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFooterItemProps) {
   const { t } = useTranslation(messages);
-  const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
-  const subscription = useSubscription(egoSummarySubscription, {}, setSummary);
-  const space = selectBannerSpace(summary, agentId);
-  if (!space || subscription.status !== "live") return null;
+  const toast = useToast();
+  const inspectForm = useRpc(egoFormInspectRpc);
+  const submitForm = useRpc(egoFormSubmitRpc);
 
-  const c = theme.colors;
+  const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
+  const [inspected, setInspected] = useState<InspectedSpace | null>(null);
+  const [retainedSpace, setRetainedSpace] = useState<BannerSpace | null>(null);
+  const [completedSpaceId, setCompletedSpaceId] = useState<number | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [updatedNoticeSignature, setUpdatedNoticeSignature] = useState<string | null>(null);
+
+  const unmountedRef = useRef(false);
+  const activeAgentRef = useRef(agentId);
+  activeAgentRef.current = agentId;
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => { unmountedRef.current = true; };
+  }, []);
+
+  useEffect(() => {
+    setInspected(null);
+    setRetainedSpace(null);
+    setCompletedSpaceId(null);
+    setUpdatedNoticeSignature(null);
+  }, [agentId]);
+
+  const subscription = useSubscription(egoSummarySubscription, {}, setSummary);
+  const liveSpace = subscription.status === "live" ? selectBannerSpace(summary, agentId) : null;
+  const visibleLiveSpace = liveSpace && liveSpace.id !== completedSpaceId ? liveSpace : null;
+  const space = retainedSpace && retainedSpace.id !== completedSpaceId ? retainedSpace : visibleLiveSpace;
+  const spaceId = space?.id ?? null;
+
+  useEffect(() => {
+    if (completedSpaceId !== null && liveSpace?.id !== completedSpaceId) {
+      setCompletedSpaceId(null);
+    }
+  }, [completedSpaceId, liveSpace?.id]);
+
+  useEffect(() => {
+    if (!retainedSpace || submitting) { return; }
+    if (visibleLiveSpace?.id === retainedSpace.id) {
+      setRetainedSpace(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setRetainedSpace(null);
+    }, RETAINED_SPACE_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [retainedSpace, submitting, visibleLiveSpace?.id]);
+
+  useEffect(() => {
+    if (spaceId === null) {
+      setInspected(null);
+      setUpdatedNoticeSignature(null);
+      return;
+    }
+    let cancelled = false;
+    setInspected((previous) => (previous?.spaceId === spaceId ? previous : null));
+    setUpdatedNoticeSignature(null);
+    void inspectForm({ spaceId }).then((result) => {
+      if (cancelled || unmountedRef.current) { return; }
+      setInspected({
+        spaceId,
+        targetId: result.targetId ?? null,
+        form: result.form,
+        url: result.url ?? "",
+        title: result.title ?? "",
+      });
+    }).catch(() => {
+      if (cancelled || unmountedRef.current) { return; }
+      setInspected({ spaceId, targetId: null, form: null, url: "", title: "" });
+    });
+    return () => { cancelled = true; };
+  }, [agentId, inspectForm, spaceId]);
+
+  if (!space) { return null; }
+
+  const activeInspection = inspected && inspected.spaceId === space.id ? inspected : null;
+  const openLiveScreen = () => openScreen({
+    screenId: "browser",
+    params: { spaceId: String(space.id), mode: "liveScreen" },
+  });
+
+  async function handleInlineSubmit(values: Array<{ id: string; value: string }>): Promise<QuickFillSubmitResult> {
+    if (!space || !activeInspection || !activeInspection.form || !activeInspection.targetId) {
+      return { ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed" };
+    }
+    const targetSpace = space;
+    const targetAgentId = agentId;
+    const targetId = activeInspection.targetId;
+    const currentForm = activeInspection.form;
+    setSubmitting(true);
+    setRetainedSpace(targetSpace);
+    try {
+      const result = await submitForm({
+        spaceId: targetSpace.id,
+        targetId,
+        signature: currentForm.signature,
+        values,
+        submit: true,
+        mode: "inline",
+      });
+      const resolution = resolveInlineFormSubmit(currentForm, result);
+      const isSameAgent = !unmountedRef.current && activeAgentRef.current === targetAgentId;
+      if (isSameAgent) {
+        if (resolution.completed) {
+          setCompletedSpaceId(targetSpace.id);
+          setInspected(null);
+          setUpdatedNoticeSignature(null);
+          setRetainedSpace(null);
+          toast.show(t("signedIn"), { variant: "success" });
+        } else if (resolution.shouldUpdateForm) {
+          setInspected((previous) => (
+            previous && previous.spaceId === targetSpace.id
+              ? {
+                  ...previous,
+                  form: resolution.nextForm,
+                  url: resolution.nextUrl ?? previous.url,
+                }
+              : previous
+          ));
+          setUpdatedNoticeSignature(resolution.updatedNoticeSignature);
+          if (result.reason === "form_changed" && !isQuickFillAvailable(resolution.nextForm)) {
+            toast.show(t("formUpdated"), { variant: "info" });
+          }
+        }
+      } else if (!unmountedRef.current && resolution.completed) {
+        toast.show(t("signedIn"), { variant: "success" });
+      }
+      return result;
+    } catch {
+      return { ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed" };
+    } finally {
+      if (!unmountedRef.current) {
+        setSubmitting(false);
+      }
+    }
+  }
+
+  if (activeInspection && activeInspection.targetId && isQuickFillAvailable(activeInspection.form)) {
+    return (
+      <View style={{ marginHorizontal: 8, marginVertical: 6 }}>
+        <QuickFillCard
+          key={activeInspection.form.signature}
+          variant="inline"
+          theme={theme}
+          url={activeInspection.url}
+          title={activeInspection.title || space.name}
+          form={activeInspection.form}
+          disabled={subscription.status !== "live" && !retainedSpace}
+          initialNotice={updatedNoticeSignature === activeInspection.form.signature ? t("formUpdated") : null}
+          onClearNotice={() => setUpdatedNoticeSignature(null)}
+          onSubmit={handleInlineSubmit}
+          onSwitchToLiveScreen={openLiveScreen}
+        />
+      </View>
+    );
+  }
+
+  const colors = theme.colors;
+  const inspectedUrl = activeInspection?.url ?? "";
+  const isHttps = HTTPS_SCHEME_RE.test(inspectedUrl);
+  const label = (inspectedUrl ? hostnameFrom(inspectedUrl) : "") || space.name || t("title");
+
   return (
     <View style={{
-      flexDirection: "row", alignItems: "center", gap: 10, margin: 8, padding: 10, paddingLeft: 14,
-      borderRadius: 12, backgroundColor: c.surface1, borderColor: c.statusWarning, borderWidth: 1,
+      flexDirection: "row", alignItems: "center", gap: 10, marginHorizontal: 8, marginVertical: 6,
+      padding: 10, paddingLeft: 14, borderRadius: 12,
+      backgroundColor: colors.surface1, borderColor: colors.statusWarning, borderWidth: 1,
     }}>
-      <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: c.statusWarning }} />
+      {isHttps ? (
+        <Icon name="Lock" size={14} color={colors.statusSuccess} />
+      ) : (
+        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.statusWarning }} />
+      )}
       <View style={{ flex: 1, gap: 2 }}>
-        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 15, fontWeight: "700" }}>
-          {space.name || t("title")}
+        <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+          {label}
         </Text>
-        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("waiting")}</Text>
+        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          {t("waiting")}
+        </Text>
       </View>
-      <Pressable accessibilityRole="button" accessibilityLabel={t("openSpace") + " " + space.name}
-        onPress={() => openScreen({ screenId: "browser", params: { spaceId: String(space.id) } })}
-        style={{
-          minHeight: 40, paddingHorizontal: 18, borderRadius: 20,
-          backgroundColor: c.accent, justifyContent: "center",
-        }}>
-        <Text style={{ color: c.accentForeground, fontSize: 14, fontWeight: "600" }}>{t("open")}</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel={t("openScreen") + " " + label}
+        onPress={openLiveScreen}
+        style={({ pressed }) => ({
+          minHeight: 36, paddingHorizontal: 14, borderRadius: 18,
+          backgroundColor: colors.accent, justifyContent: "center", opacity: pressed ? 0.8 : 1,
+        })}>
+        <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+          {t("openScreen")}
+        </Text>
       </Pressable>
     </View>
   );

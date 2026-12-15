@@ -10,7 +10,7 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 3;
+export const WORKER_SCRIPT_VERSION = 4;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
@@ -97,11 +97,14 @@ ${cdpSource}
   }
 
   const originalOwnerships = new Map();
+  const peekingSpaces = new Set();
   const activeEmulations = new Map();
 
-  async function resolveTargetSessionUnlocked(spaceId, targetId) {
+  async function resolveTargetSessionInfoUnlocked(spaceId, targetId, timeoutMs) {
     const stream = streams.get(spaceId + ":" + targetId);
-    if (stream && stream.sessionId) return stream.sessionId;
+    if (stream && stream.sessionId) {
+      return { sessionId: stream.sessionId, ephemeral: false };
+    }
     await ego.useTaskSpace(spaceId);
     const tabs = normalizeTabs(await ego.listTabs());
     if (!tabs.some((tab) => tab.targetId === targetId)) {
@@ -110,8 +113,14 @@ ${cdpSource}
     const attached = await sendCDP(spaceId, "Target.attachToTarget", {
       targetId,
       flatten: true,
-    });
-    return attached && attached.sessionId ? String(attached.sessionId) : undefined;
+    }, undefined, timeoutMs);
+    const sessionId = attached && attached.sessionId ? String(attached.sessionId) : null;
+    return sessionId ? { sessionId, ephemeral: true } : null;
+  }
+
+  async function resolveTargetSessionUnlocked(spaceId, targetId) {
+    const resolved = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+    return resolved ? resolved.sessionId : null;
   }
 
   async function clearSpaceEmulationsUnlocked(spaceId) {

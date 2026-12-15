@@ -188,3 +188,45 @@ test("each successful poll updates both owner lists, prunes, and fails closed on
   writeFileSync(filePath, "{");
   assert.equal((await watcher.pollOnce())?.waitingSpaces[0].ownerAgentId, null);
 });
+
+test("pollOnce called during an in-flight poll schedules one immediate follow-up poll", async () => {
+  let pollCount = 0;
+  let releaseFirstPoll: (() => void) | null = null;
+  let spaces: EgoTaskSpace[] = [
+    { id: 1, name: "waiting", ownership: "agentDelegatedToUser", recentTabTitles: [] },
+  ];
+  const bridge: WorkerBridge = {
+    async ensure() { return { port: 1, pid: 1, nodeVersion: "v1", version: "0.6.5" }; },
+    async request(_method, path) {
+      if (path === "/spaces") {
+        pollCount += 1;
+        if (pollCount === 1) {
+          await new Promise<void>((resolve) => { releaseFirstPoll = resolve; });
+        }
+        return { spaces };
+      }
+      return { ok: true };
+    },
+    openStream() { return { close() {}, done: Promise.resolve() }; },
+    async heartbeat() {},
+    async dispose() {},
+  };
+
+  const { watcher, summaries } = watcherWith(bridge);
+  const first = watcher.pollOnce();
+  assert.equal(pollCount, 1);
+
+  // Ownership changes while the first poll is in flight and triggers another pollOnce.
+  spaces = [{ id: 1, name: "waiting", ownership: "agent", recentTabTitles: [] }];
+  const second = watcher.pollOnce();
+  assert.equal(pollCount, 1, "does not overlap concurrent worker requests");
+
+  releaseFirstPoll!();
+  await Promise.all([first, second]);
+
+  // Give microtasks a turn to finish the queued repoll.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(pollCount, 2, "runs one immediate follow-up poll");
+  assert.equal(summaries.length, 2);
+  assert.equal(summaries[1].waitingCount, 0, "follow-up poll publishes updated post-submit state");
+});

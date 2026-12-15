@@ -99,7 +99,13 @@ export default function contribute(server: PluginServerContext) {
   server.handle(egoInputRpc, (input) => controller.input(input));
   server.handle(egoEmulationRpc, (input) => controller.emulation(input));
   server.handle(egoFormInspectRpc, (input) => controller.inspectForm(input));
-  server.handle(egoFormSubmitRpc, (input) => controller.submitForm(input));
+  server.handle(egoFormSubmitRpc, async (input) => {
+    const result = await controller.submitForm(input);
+    if (input.mode === "inline" && result.completed) {
+      void watcher.pollOnce();
+    }
+    return result;
+  });
 
   server.handle(egoStreamSubscription, (input, context) => {
     let closed = false;

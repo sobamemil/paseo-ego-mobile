@@ -81,6 +81,7 @@
   "quickFillFailed": "입력 내용을 전송하지 못했습니다.",
   "formUpdated": "양식이 변경되었습니다. 새로 확인해 주세요.",
   "checkOnScreen": "화면에서 확인",
-  "switchForOAuthOrCaptcha": "소셜 로그인 · 인증이 필요하면 화면 보기",
-  "switchToLiveScreen": "직접 화면 조작하기"
+  "switchForOAuthOrCaptcha": "소셜 로그인 · 인증은 화면 보기에서 진행",
+  "signedIn": "로그인 완료",
+  "openScreen": "화면 열기"
 }

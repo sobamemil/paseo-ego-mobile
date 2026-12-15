@@ -81,6 +81,7 @@
   "quickFillFailed": "Could not submit the form.",
   "formUpdated": "The form changed. Please check the updated fields.",
   "checkOnScreen": "Check on screen",
-  "switchForOAuthOrCaptcha": "Need social sign-in or CAPTCHA? View screen",
-  "switchToLiveScreen": "Interact with screen directly"
+  "switchForOAuthOrCaptcha": "Use Live Screen for SSO or CAPTCHA",
+  "signedIn": "Signed in",
+  "openScreen": "Open Screen"
 }

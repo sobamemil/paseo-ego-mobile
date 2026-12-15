@@ -53,6 +53,9 @@ function fakeBridge(info: WorkerInfo | Error = { port: 1, pid: 1, nodeVersion: "
           submitLabel: "Sign in",
           hasOAuthOrCaptcha: false,
         },
+        targetId: "t1",
+        url: "https://a.test/login",
+        title: "Sign in",
       };
       if (path === "/form/submit") return {
         ok: true,
@@ -425,4 +428,137 @@ test("inspectForm and submitForm enforce control lease and never leak values in 
   assert.equal(failed.submitted, false);
   assert.equal(failed.reason, "form_submit_failed");
   assert.equal(JSON.stringify(failed).includes(leakedSecret), false);
+});
+
+test("inspectForm without targetId suppresses handoff-watcher duplicate alerts via wasSelfReleased", async () => {
+  const fake = fakeBridge();
+  let clock = 10_000;
+  let suppressedDuringPeek = false;
+  const baseRequest = fake.bridge.request;
+  const controller = createController({
+    bridge: {
+      ...fake.bridge,
+      async request(method, path, body) {
+        if (path === "/form/inspect") {
+          suppressedDuringPeek = controller.wasSelfReleased(1);
+          clock += 20;
+        }
+        return baseRequest(method, path, body);
+      },
+    },
+    settings: () => SETTINGS,
+    now: () => clock,
+  });
+
+  assert.equal(controller.wasSelfReleased(1), false);
+  const inspected = await controller.inspectForm({ spaceId: 1 });
+  assert.equal(suppressedDuringPeek, true, "suppressed before/during the waiting-space peek");
+  assert.equal(controller.wasSelfReleased(1), true, "suppressed after the waiting-space peek");
+  assert.equal(inspected.form?.signature, "f1:demo");
+  assert.equal(inspected.targetId, "t1");
+  assert.equal(inspected.url, "https://a.test/login");
+  assert.equal(inspected.title, "Sign in");
+
+  const inspectCall = fake.calls.find((call) => call.path === "/form/inspect");
+  assert.deepEqual(inspectCall?.body, { spaceId: 1 });
+
+  // Suppression also holds if the worker request rejects mid-peek.
+  clock += 20_000;
+  assert.equal(controller.wasSelfReleased(1), false);
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/form/inspect") {
+      throw new Error("peek failed");
+    }
+    return baseRequest(method, path, body);
+  };
+  const failedController = createController({
+    bridge: fake.bridge,
+    settings: () => SETTINGS,
+    now: () => clock,
+  });
+  const failed = await failedController.inspectForm({ spaceId: 1 });
+  assert.deepEqual(failed, { form: null });
+  assert.equal(failedController.wasSelfReleased(1), true);
+});
+
+test("repeated take preserves originalOwnership and controlled inspectForm does not mark selfReleased", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  let space1Ownership: "agentDelegatedToUser" | "agent" = "agentDelegatedToUser";
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/spaces") {
+      return { spaces: [{ id: 1, name: "demo", ownership: space1Ownership, recentTabTitles: [] }] };
+    }
+    if (path === "/space/control" && Body.parse(body)?.action === "take") {
+      space1Ownership = "agent";
+    }
+    return baseRequest(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  // Second take sees space1Ownership === "agent" on the worker, but must preserve originalOwnership.
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  // Inspecting while already controlled does not mark selfReleased.
+  assert.equal(controller.wasSelfReleased(1), false);
+  await controller.inspectForm({ spaceId: 1 });
+  assert.equal(controller.wasSelfReleased(1), false);
+
+  await controller.spaceControl({ spaceId: 1, action: "release" });
+  const releaseCall = fake.calls.find((call) => call.path === "/space/control" && call.body?.action === "release");
+  assert.equal(releaseCall?.body?.releaseMode, "restore", "preserves original agentDelegatedToUser ownership");
+});
+
+test("inline submitForm rejects when controlled (space_in_use) and marks selfReleased when uncontrolled", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  let suppressedDuringSubmit = false;
+  let clock = 5_000;
+  const controller = createController({
+    bridge: {
+      ...fake.bridge,
+      async request(method, path, body) {
+        if (path === "/form/submit") {
+          suppressedDuringSubmit = controller.wasSelfReleased(1);
+          clock += 25;
+          fake.calls.push({ method, path, body: Body.parse(body) });
+          return { ok: true, submitted: true, completed: true, form: null, url: "https://a.test/home" };
+        }
+        return baseRequest(method, path, body);
+      },
+    },
+    settings: () => SETTINGS,
+    now: () => clock,
+  });
+
+  // Uncontrolled inline submit succeeds, forwards mode: "inline", and suppresses watcher alerts.
+  const inlineOk = await controller.submitForm({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:demo",
+    values: [{ id: "ego-field-1", value: "pw" }],
+    mode: "inline",
+  });
+  assert.equal(inlineOk.ok, true);
+  assert.equal(inlineOk.completed, true);
+  assert.equal(suppressedDuringSubmit, true);
+  assert.equal(controller.wasSelfReleased(1), true);
+  const submitCall = fake.calls.find((call) => call.path === "/form/submit");
+  assert.equal(submitCall?.body?.mode, "inline");
+
+  // Once BrowserScreen holds a control lease, inline submit refuses with space_in_use.
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const beforeCalls = fake.calls.length;
+  const blocked = await controller.submitForm({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:demo",
+    values: [{ id: "ego-field-1", value: "pw" }],
+    mode: "inline",
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.completed, false);
+  assert.equal(blocked.reason, "space_in_use");
+  assert.equal(fake.calls.length, beforeCalls, "never forwards inline submit while controlled");
 });

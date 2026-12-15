@@ -53,19 +53,27 @@ export interface EgoController {
     width?: number; height?: number;
   }): Promise<{ ok: boolean; preset: EgoEmulationPreset }>;
   inspectForm(input: {
-    spaceId: number; targetId: string;
-  }): Promise<{ form: EgoFormSnapshot | null }>;
+    spaceId: number;
+    targetId?: string;
+  }): Promise<{
+    form: EgoFormSnapshot | null;
+    targetId?: string | null;
+    url?: string;
+    title?: string;
+  }>;
   submitForm(input: {
     spaceId: number;
     targetId: string;
     signature: string;
     values: Array<{ id: string; value: string }>;
     submit?: boolean;
+    mode?: "controlled" | "inline";
   }): Promise<{
     ok: boolean;
     submitted: boolean;
     form: EgoFormSnapshot | null;
     url: string;
+    completed?: boolean;
     reason?: string;
   }>;
   openStream(input: {
@@ -152,16 +160,22 @@ export function createController(deps: ControllerDeps): EgoController {
     async spaceControl(input) {
       const { spaceId, action } = input;
       if (action === "take") {
-        const spaces = SpaceListSchema.parse(await deps.bridge.request("GET", "/spaces"));
-        const space = spaces.spaces.find((candidate) => candidate.id === spaceId);
-        const originalOwnership: EgoOwnership = space ? space.ownership : "agent";
+        const existing = controlled.get(spaceId);
+        let originalOwnership: EgoOwnership;
+        if (existing) {
+          originalOwnership = existing.originalOwnership;
+        } else {
+          const spaces = SpaceListSchema.parse(await deps.bridge.request("GET", "/spaces"));
+          const space = spaces.spaces.find((candidate) => candidate.id === spaceId);
+          originalOwnership = space ? space.ownership : "agent";
+        }
         const result = egoSpaceControlRpc.output.parse(await deps.bridge.request(
           "POST", "/space/control", { spaceId, action: "take" },
         ));
         cancelIdleRelease(spaceId);
         controlled.set(spaceId, {
           originalOwnership,
-          emulationPreset: controlled.get(spaceId)?.emulationPreset ?? null,
+          emulationPreset: existing?.emulationPreset ?? null,
           mobileTakenAt: now(),
           idleTimer: null,
         });
@@ -304,22 +318,38 @@ export function createController(deps: ControllerDeps): EgoController {
     },
 
     async inspectForm(input) {
-      if (!input.targetId) {
+      if (input.targetId !== undefined && !input.targetId.trim()) {
         return { form: null };
       }
-      const raw = await deps.bridge.request("POST", "/form/inspect", {
-        spaceId: input.spaceId,
-        targetId: input.targetId,
-      }).catch(() => null);
-      if (raw === null) {
-        return { form: null };
+      const isWaitingPeek = input.targetId === undefined && !controlled.has(input.spaceId);
+      if (isWaitingPeek) {
+        selfReleased.set(input.spaceId, now());
       }
-      const parsed = egoFormInspectRpc.output.safeParse(raw);
-      return parsed.success ? parsed.data : { form: null };
+      try {
+        const payload: { spaceId: number; targetId?: string } = { spaceId: input.spaceId };
+        if (input.targetId !== undefined) {
+          payload.targetId = input.targetId;
+        }
+        const raw = await deps.bridge.request("POST", "/form/inspect", payload).catch(() => null);
+        if (raw === null) {
+          return { form: null };
+        }
+        const parsed = egoFormInspectRpc.output.safeParse(raw);
+        return parsed.success ? parsed.data : { form: null };
+      } finally {
+        if (isWaitingPeek) {
+          selfReleased.set(input.spaceId, now());
+        }
+      }
     },
 
     async submitForm(input) {
-      if (!controlled.has(input.spaceId)) {
+      const mode = input.mode ?? "controlled";
+      if (mode === "inline") {
+        if (controlled.has(input.spaceId)) {
+          return { ok: false, submitted: false, completed: false, form: null, url: "", reason: "space_in_use" };
+        }
+      } else if (!controlled.has(input.spaceId)) {
         return { ok: false, submitted: false, form: null, url: "", reason: "control lease required" };
       }
       if (!input.targetId) {
@@ -328,22 +358,32 @@ export function createController(deps: ControllerDeps): EgoController {
       if (!input.signature.trim()) {
         return { ok: false, submitted: false, form: null, url: "", reason: "signature required" };
       }
-      const raw = await deps.bridge.request("POST", "/form/submit", {
-        spaceId: input.spaceId,
-        targetId: input.targetId,
-        signature: input.signature,
-        values: input.values,
-        submit: input.submit ?? true,
-      }).catch(() => null);
-      if (raw === null) {
-        // Never surface bridge error details that might contain request context.
-        return { ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed" };
+      if (mode === "inline") {
+        selfReleased.set(input.spaceId, now());
       }
-      const parsed = egoFormSubmitRpc.output.safeParse(raw);
-      if (!parsed.success) {
-        return { ok: false, submitted: false, form: null, url: "", reason: "invalid_form_response" };
+      try {
+        const raw = await deps.bridge.request("POST", "/form/submit", {
+          spaceId: input.spaceId,
+          targetId: input.targetId,
+          signature: input.signature,
+          values: input.values,
+          submit: input.submit ?? true,
+          mode,
+        }).catch(() => null);
+        if (raw === null) {
+          // Never surface bridge error details that might contain request context.
+          return { ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed" };
+        }
+        const parsed = egoFormSubmitRpc.output.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, submitted: false, form: null, url: "", reason: "invalid_form_response" };
+        }
+        return parsed.data;
+      } finally {
+        if (mode === "inline") {
+          selfReleased.set(input.spaceId, now());
+        }
       }
-      return parsed.data;
     },
 
     openStream: rooms.openStream,
