@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -7,12 +8,10 @@ import {
 import { join } from "node:path";
 import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "./worker-source";
 
-export interface WorkerInfo {
-  port: number;
-  pid: number;
-  nodeVersion: string;
-  version: string;
-}
+const WorkerInfoSchema = z.object({
+  port: z.number().int().positive(), pid: z.number(), nodeVersion: z.string(), version: z.string(),
+});
+export type WorkerInfo = z.infer<typeof WorkerInfoSchema>;
 
 export interface StreamHandle {
   close(): void;
@@ -22,7 +21,7 @@ export interface StreamHandle {
 /** Injectable surface the controller and watcher talk to; tests supply fakes. */
 export interface WorkerBridge {
   ensure(): Promise<WorkerInfo>;
-  request<T = unknown>(method: "GET" | "POST", path: string, body?: unknown): Promise<T>;
+  request(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown>;
   openStream(
     query: Record<string, string | number>,
     onEvent: (event: unknown) => void,
@@ -60,7 +59,7 @@ function defaultRuntimeDir(): string {
 }
 
 function isRetryableNetworkError(error: unknown): boolean {
-  const message = String((error as Error)?.message || error);
+  const message = error instanceof Error ? error.message : String(error);
   return /ECONNRESET|fetch failed|ECONNREFUSED|socket hang up/i.test(message);
 }
 
@@ -119,8 +118,7 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
       }
       if (existsSync(readyPath)) {
         try {
-          const parsed = JSON.parse(await readFile(readyPath, "utf8")) as WorkerInfo;
-          if (parsed && typeof parsed.port === "number" && parsed.port > 0) return parsed;
+          return WorkerInfoSchema.parse(JSON.parse(await readFile(readyPath, "utf8")));
         } catch { /* partial write, retry */ }
       }
       if (Date.now() > deadline) throw new Error("ego-mobile worker ready timeout");
@@ -171,7 +169,7 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
     const current = await start();
     const headers: Record<string, string> = {
       Authorization: "Bearer " + token,
-      Accept: method === "GET" ? "application/json" : "application/json",
+      Accept: "application/json",
     };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const response = await fetchImpl(baseUrl(current) + path, {
@@ -184,20 +182,20 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
     let parsed: unknown = null;
     try { parsed = text ? JSON.parse(text) : null; } catch { parsed = { error: text }; }
     if (!response.ok) {
-      const error = parsed as { error?: string } | null;
-      throw new Error((error && error.error) || ("HTTP " + response.status));
+      const error = z.object({ error: z.string() }).safeParse(parsed);
+      throw new Error(error.success ? error.data.error : "HTTP " + response.status);
     }
     return parsed;
   }
 
-  async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  async function request(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
     try {
-      return (await once(method, path, body)) as T;
+      return await once(method, path, body);
     } catch (error) {
       // G9: one retry for idempotent reads after a keep-alive race.
       if (method === "GET" && isRetryableNetworkError(error)) {
         info = null;
-        return (await once(method, path, body)) as T;
+        return await once(method, path, body);
       }
       throw error;
     }
@@ -245,7 +243,7 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
           }
         }
       } catch (error) {
-        if (!controller.signal.aborted) onError(error as Error);
+        if (!controller.signal.aborted) onError(error instanceof Error ? error : new Error(String(error)));
       } finally {
         activeStreams.delete(controller);
         if (onClose) onClose();

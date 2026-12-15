@@ -1,0 +1,86 @@
+import { z } from "zod";
+import { EgoFocusedInputSchema, egoInputRpc } from "../shared/contracts";
+import type { WorkerBridge } from "./worker-manager";
+
+export type InputRequest = z.input<typeof egoInputRpc.input>;
+export type InputResult = z.output<typeof egoInputRpc.output>;
+const TapResponse = z.object({ ok: z.literal(true), focusedInput: EgoFocusedInputSchema });
+
+/** Called after the controller checks the space lease and the tab. */
+export async function dispatchInput(
+  bridge: WorkerBridge, { spaceId, targetId, event }: InputRequest,
+): Promise<InputResult> {
+  const target = { spaceId, targetId };
+  const cdp = (method: string, params: Record<string, unknown>) =>
+    bridge.request("POST", "/cdp", { ...target, method, params });
+
+  switch (event.kind) {
+    case "tap":
+    case "doubleTap": {
+      const clickCount = event.kind === "doubleTap" ? 2 : event.clickCount ?? 1;
+      const response = await bridge.request("POST", "/input/tap", {
+        ...target, x: event.x, y: event.y, clickCount,
+      });
+      // Never replay a potentially successful click after an ambiguous response.
+      const { focusedInput } = TapResponse.parse(response);
+      return { ok: true, reason: null, focusedInput };
+    }
+    case "rightClick": {
+      const mouse = { x: event.x, y: event.y, button: "right", clickCount: 1 };
+      await cdp("Input.dispatchMouseEvent", { ...mouse, type: "mousePressed", buttons: 2 });
+      await cdp("Input.dispatchMouseEvent", { ...mouse, type: "mouseReleased", buttons: 0 });
+      break;
+    }
+    case "wheel":
+      await cdp("Input.dispatchMouseEvent", {
+        type: "mouseWheel", x: 200, y: 300, deltaX: event.deltaX, deltaY: event.deltaY,
+      });
+      break;
+    case "insertText":
+      await cdp("Input.insertText", { text: event.text });
+      break;
+    case "keyPress": {
+      const key = keyDefinition(event.key);
+      await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...key });
+      await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+      if (event.key === "Tab") {
+        // Tab can move focus from one field into a password field. Re-probe
+        // focus metadata (never values) so the client can mask in time. A
+        // failed probe must not fail the key press itself.
+        const response = await bridge.request("POST", "/input/focus", target)
+          .catch(() => null);
+        const probe = response === null ? null : TapResponse.safeParse(response);
+        return probe?.success
+          ? { ok: true, reason: null, focusedInput: probe.data.focusedInput }
+          : { ok: true, reason: null };
+      }
+      break;
+    }
+    case "dialog":
+      await cdp("Page.handleJavaScriptDialog", {
+        accept: event.action === "accept", promptText: event.promptText,
+      });
+      break;
+  }
+  return { ok: true, reason: null };
+}
+
+/** CDP key definitions for the quick-key bar. */
+function keyDefinition(key: string): Record<string, unknown> {
+  switch (key) {
+    case "Enter":
+      return { key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+    case "Tab":
+      return { key: "Tab", code: "Tab", text: "\t", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 };
+    case "Backspace":
+      return { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 };
+    case "Escape":
+      return { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };
+    case "ArrowUp":
+      return { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38, nativeVirtualKeyCode: 38 };
+    case "ArrowDown":
+      return { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40, nativeVirtualKeyCode: 40 };
+    default:
+      return { key, code: "Key" + key.toUpperCase(), text: key, windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0), nativeVirtualKeyCode: key.toUpperCase().charCodeAt(0) };
+  }
+}

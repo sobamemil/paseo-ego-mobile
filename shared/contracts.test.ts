@@ -79,11 +79,9 @@ test("input events cover every interaction kind", () => {
   }
   assert.equal(EgoInputEventSchema.safeParse({ kind: "tap", x: 0 }).success, false);
   assert.equal(EgoInputEventSchema.safeParse({ kind: "swipe", dx: 1 }).success, false);
-  assert.equal(
-    (EgoInputEventSchema.parse({ kind: "tap", x: 5, y: 5 }) as { clickCount: number }).clickCount,
-    1,
-    "tap defaults to a single click",
-  );
+  const tap = EgoInputEventSchema.parse({ kind: "tap", x: 5, y: 5 });
+  assert.ok(tap.kind === "tap");
+  assert.equal(tap.clickCount, 1);
 });
 
 test("navigate input requires a url only for goto", () => {

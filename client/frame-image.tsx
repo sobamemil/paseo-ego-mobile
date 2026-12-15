@@ -35,10 +35,7 @@ function finishFrame(state: BufferState, slot: Slot, source: FrameSlot): BufferS
 export interface FrameImageProps {
   dataBase64: string;
   mimeType: string;
-  width: number;
-  height: number;
   theme: PluginTheme;
-  compact: boolean;
   zoom?: Zoom;
   label?: string;
   style?: ImageStyle;
@@ -48,8 +45,6 @@ export interface FrameImageProps {
 export function FrameImage({
   dataBase64,
   mimeType,
-  width,
-  height,
   theme,
   zoom,
   label,
@@ -72,10 +67,10 @@ export function FrameImage({
     position: "absolute",
     top: 0,
     left: 0,
-    width: width || "100%",
-    height: height || "100%",
+    width: "100%",
+    height: "100%",
     resizeMode: "contain",
-    backgroundColor: theme.colors.surface1,
+    backgroundColor: theme.colors.surface0,
   };
 
   return (
@@ -93,6 +88,7 @@ export function FrameImage({
         return (
           <Image
             key={slot}
+            fadeDuration={0}
             source={{ uri: source.uri }}
             accessible={isActive}
             accessibilityLabel={isActive ? label : undefined}

@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSpaceOwnerStore, type SpaceOwnerStore } from "./space-owners";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHandoffWatcher, sortSpaces } from "./handoff-watcher";
@@ -20,11 +24,11 @@ function bridgeWith(spaces: EgoTaskSpace[] | Error): WorkerBridge & { requests: 
   return {
     get requests() { return state.requests; },
     async ensure() { return { port: 1, pid: 1, nodeVersion: "v1", version: "0.6.5" }; },
-    async request<T = unknown>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    async request(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
       state.requests += 1;
       if (spaces instanceof Error) throw spaces;
-      if (path === "/spaces") return { spaces } as T;
-      return { ok: true } as T;
+      if (path === "/spaces") return { spaces };
+      return { ok: true };
     },
     openStream() { return { close() {}, done: Promise.resolve() }; },
     async heartbeat() {},
@@ -35,7 +39,7 @@ function bridgeWith(spaces: EgoTaskSpace[] | Error): WorkerBridge & { requests: 
 function watcherWith(
   bridge: WorkerBridge,
   options: {
-    spaces?: EgoTaskSpace[];
+    owners?: SpaceOwnerStore;
     selfReleased?: boolean;
     notifyOnHandoff?: boolean;
   } = {},
@@ -45,6 +49,7 @@ function watcherWith(
   const timers: Array<{ fn: () => void; ms: number }> = [];
   const watcher = createHandoffWatcher({
     bridge,
+    owners: options.owners,
     settings: () => ({
       ...SETTINGS,
       notifyOnHandoff: options.notifyOnHandoff ?? true,
@@ -54,7 +59,7 @@ function watcherWith(
       notifications.push({ body: input.body, spaceId: input.data.spaceId });
     },
     onSummary: (summary) => summaries.push(summary),
-    setTimer: (fn, ms) => { timers.push({ fn, ms }); return 1 as never; },
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return setTimeout(() => {}, 0); },
     clearTimer: () => {},
   });
   return { watcher, notifications, summaries, timers };
@@ -69,7 +74,7 @@ test("first poll seeds ownership without notifying", async () => {
   assert.equal(notifications.length, 0, "seeding never notifies");
   assert.equal(summary?.waitingCount, 1);
   assert.equal(summary?.totalSpaces, 1);
-  assert.deepEqual(summary?.waitingSpaces[0], { id: 1, name: "demo", recentTabTitles: ["Doc"] });
+  assert.deepEqual(summary?.waitingSpaces[0], { ownerAgentId: null, id: 1, name: "demo", recentTabTitles: ["Doc"] });
   assert.equal(summaries.length, 1);
 });
 
@@ -162,4 +167,24 @@ test("sortSpaces orders waiting, user, agent, then ascending id", () => {
   ];
   const sorted = sortSpaces(input);
   assert.deepEqual(sorted.map((s) => s.id), [1, 3, 4, 2, 5]);
+});
+
+test("each successful poll updates both owner lists, prunes, and fails closed on invalid edits", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-watch-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "owners.json");
+  const owners = createSpaceOwnerStore({ filePath });
+  owners.set(1, "a");
+  owners.set(2, "b");
+  const { watcher } = watcherWith(bridgeWith([
+    { id: 1, name: "demo", ownership: "agentDelegatedToUser", recentTabTitles: [] },
+  ]), { owners });
+  assert.equal((await watcher.pollOnce())?.spaces[0].ownerAgentId, "a");
+  assert.equal(owners.get(2), null);
+  writeFileSync(filePath, '{"1":"another"}');
+  const summary = await watcher.pollOnce();
+  assert.equal(summary?.waitingSpaces[0].ownerAgentId, "another");
+  assert.equal(summary?.spaces[0].ownerAgentId, "another");
+  writeFileSync(filePath, "{");
+  assert.equal((await watcher.pollOnce())?.waitingSpaces[0].ownerAgentId, null);
 });

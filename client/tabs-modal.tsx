@@ -7,6 +7,7 @@ import { messages } from "./messages";
 
 export interface TabsModalProps {
   visible: boolean;
+  disabled: boolean;
   theme: PluginTheme;
   tabs: EgoTab[];
   activeTargetId: string | null;
@@ -18,6 +19,7 @@ export interface TabsModalProps {
 
 export function TabsModal({
   visible,
+  disabled,
   theme,
   tabs,
   activeTargetId,
@@ -35,7 +37,7 @@ export function TabsModal({
       onOpenChange={(next) => { if (!next) onClose(); }}
     >
       <Modal.Content scrollable={false} contentContainerStyle={{ gap: 10, padding: 14 }}>
-        <Pressable
+        <Pressable disabled={disabled}
           onPress={() => {
             onClose();
             onNewTab();
@@ -45,6 +47,7 @@ export function TabsModal({
             alignItems: "center",
             gap: 4,
             alignSelf: "flex-start",
+            opacity: disabled ? 0.4 : 1,
             minHeight: 44,
             paddingHorizontal: 10,
             paddingVertical: 5,
@@ -63,6 +66,7 @@ export function TabsModal({
             const active = tab.targetId === activeTargetId;
             return (
               <Pressable
+                disabled={disabled}
                 key={tab.targetId}
                 onPress={() => {
                   onClose();
@@ -76,7 +80,7 @@ export function TabsModal({
                   minHeight: 44,
                   paddingVertical: 4,
                   borderRadius: 10,
-                  backgroundColor: active ? theme.colors.surface2 : "transparent",
+                  backgroundColor: active ? theme.colors.surface2 : undefined,
                 }}
               >
                 <Icon
@@ -96,6 +100,7 @@ export function TabsModal({
                   {tab.title || tab.url || t("tabs")}
                 </Text>
                 <Pressable
+                  disabled={disabled}
                   accessibilityLabel={t("closeTab")}
                   onPress={() => onCloseTab(tab)}
                   style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}

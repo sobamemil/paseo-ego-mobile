@@ -6,6 +6,7 @@ import {
   egoSpaceCloseRpc,
   egoSpaceControlRpc,
   egoSpaceCreateRpc,
+  egoSpaceOwnerRpc,
   egoStatusRpc,
   egoStreamSubscription,
   egoSummarySubscription,
@@ -16,10 +17,11 @@ import {
 } from "./shared/contracts";
 import { egoMobileSettings } from "./shared/settings";
 import { createController, type EgoController } from "./server/controller";
+import { createSpaceOwnerStore } from "./server/space-owners";
 import { createHandoffWatcher, type HandoffWatcher } from "./server/handoff-watcher";
 import { createWorkerBridge, resolveEgoBrowserPath, type WorkerBridge } from "./server/worker-manager";
 
-export default function contribute(server: PluginServerContext): () => void {
+export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(egoMobileSettings);
   let latestSettings = egoMobileSettings.schema.parse({});
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
@@ -39,9 +41,11 @@ export default function contribute(server: PluginServerContext): () => void {
     settings,
   });
 
+  const owners = createSpaceOwnerStore();
   const summarySubscribers = new Set<(event: EgoSummaryEvent) => void>();
   let latestSummary: EgoSummaryEvent | null = null;
   const watcher: HandoffWatcher = createHandoffWatcher({
+    owners,
     bridge,
     settings,
     wasSelfReleased: (spaceId) => controller.wasSelfReleased(spaceId),
@@ -63,9 +67,16 @@ export default function contribute(server: PluginServerContext): () => void {
 
   server.handle(egoStatusRpc, () => controller.status());
   server.handle(egoSpaceCreateRpc, async (input) => {
-    const result = await controller.spaceCreate(input);
+    const { space } = await controller.spaceCreate(input);
+    // A corrupt space-owners.json must never fail an already-succeeded creation.
+    try { owners.set(space.id, input.agentId ?? null); } catch {}
     void watcher.pollOnce();
-    return result;
+    return { space: { ...space, ownerAgentId: owners.get(space.id) } };
+  });
+  server.handle(egoSpaceOwnerRpc, ({ spaceId, agentId }) => {
+    owners.set(spaceId, agentId);
+    void watcher.pollOnce();
+    return { ok: true };
   });
   server.handle(egoSpaceControlRpc, async (input) => {
     const result = await controller.spaceControl(input);
@@ -74,6 +85,9 @@ export default function contribute(server: PluginServerContext): () => void {
   });
   server.handle(egoSpaceCloseRpc, async (input) => {
     const result = await controller.spaceClose(input);
+    if (result.ok) {
+      try { owners.set(input.spaceId, null); } catch {}
+    }
     void watcher.pollOnce();
     return result;
   });
@@ -86,23 +100,23 @@ export default function contribute(server: PluginServerContext): () => void {
   server.handle(egoStreamSubscription, (input, context) => {
     let closed = false;
     let inFlight = false;
-    let pendingFrame: EgoStreamEvent | null = null;
+    // Coalesce fast frames without losing a title, navigation, or dialog update.
+    const pending = new Map<EgoStreamEvent["type"], EgoStreamEvent>();
     let close = () => {};
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      pendingFrame = null;
+      pending.clear();
       close();
     };
 
-    const pushEvent = (event: unknown) => {
+    const pushEvent = (streamEvent: EgoStreamEvent) => {
       if (closed || context.signal.aborted) return;
-      const streamEvent = event as EgoStreamEvent;
       if (inFlight) {
-        if (streamEvent && typeof streamEvent === "object" && streamEvent.type === "frame") {
-          pendingFrame = streamEvent;
-        }
+        // Delete first so a coalesced event keeps chronological arrival order.
+        pending.delete(streamEvent.type);
+        pending.set(streamEvent.type, streamEvent);
         return;
       }
       inFlight = true;
@@ -113,10 +127,10 @@ export default function contribute(server: PluginServerContext): () => void {
           })
           .finally(() => {
             inFlight = false;
-            if (!closed && pendingFrame) {
-              const next = pendingFrame;
-              pendingFrame = null;
-              pushEvent(next);
+            const next = pending.values().next();
+            if (!closed && !next.done) {
+              pending.delete(next.value.type);
+              pushEvent(next.value);
             }
           });
       } catch {
@@ -130,7 +144,7 @@ export default function contribute(server: PluginServerContext): () => void {
   });
 
   server.handle(egoSummarySubscription, (_input, context) => {
-    const push = context.push as (event: EgoSummaryEvent) => void;
+    const push = (event: EgoSummaryEvent) => context.push(event);
     summarySubscribers.add(push);
     context.signal.addEventListener("abort", () => {
       summarySubscribers.delete(push);
@@ -154,10 +168,10 @@ export default function contribute(server: PluginServerContext): () => void {
 
   watcher.start();
 
-  return () => {
+  return async () => {
     watcher.stop();
-    unsubscribeSettings();
-    void controller.dispose();
-    void bridge.dispose();
+    await unsubscribeSettings();
+    await controller.dispose();
+    await bridge.dispose();
   };
 }

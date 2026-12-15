@@ -1,5 +1,5 @@
 {
-  "title": "Ego 브라우저",
+  "title": "Ego Mobile",
   "spaces": "브라우저 공간",
   "openSpace": "공간 열기",
   "done": "완료",
@@ -38,7 +38,7 @@
   "retry": "다시 시도",
   "connecting": "브라우저에 연결 중",
   "streamError": "스트림 오류",
-  "settings": "Ego 브라우저 설정",
+  "settings": "Ego Mobile 설정",
   "settingsPath": "ego-browser 경로",
   "settingsPathHint": "비워 두면 PATH 사용",
   "settingsFormat": "프레임 형식",
@@ -62,5 +62,14 @@
   "resetZoom": "확대 초기화",
   "more": "더보기",
   "keyboard": "키보드",
-  "open": "열기"
+  "open": "열기",
+  "copyUrl": "URL 복사",
+  "copied": "URL을 복사했습니다",
+  "copyFailed": "URL을 복사하지 못했습니다",
+  "hideText": "텍스트 가리기",
+  "showText": "텍스트 보기",
+  "closeKeyboard": "닫기",
+  "spaceCount_one": "공간 {{count}}개",
+  "spaceCount_other": "공간 {{count}}개",
+  "inputFailed": "입력을 전송하지 못했습니다"
 }

@@ -1,540 +1,267 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
-import {
-  useRpc,
-  useSubscription,
-  useTranslation,
-  type PluginScreenProps,
-} from "@getpaseo/plugin/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
+import { useRpc, useSubscription, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  egoEmulationRpc,
-  egoInputRpc,
-  egoNavigateRpc,
-  egoSpaceCloseRpc,
-  egoSpaceControlRpc,
-  egoSpaceCreateRpc,
-  egoStatusRpc,
-  egoStreamSubscription,
-  egoSummarySubscription,
-  egoTabActionRpc,
-  egoTabsListRpc,
-  type EgoDialog,
-  type EgoStreamEvent,
-  type EgoSummaryEvent,
-  type EgoTab,
+  egoEmulationRpc, egoInputRpc, egoNavigateRpc, egoSpaceCloseRpc, egoSpaceControlRpc,
+  egoSpaceCreateRpc, egoStatusRpc, egoStreamSubscription, egoSummarySubscription,
+  egoTabActionRpc, egoTabsListRpc,
+  type EgoFocusedInput, type EgoInputEvent, type EgoStreamEvent, type EgoSummaryEvent, type EgoTab,
 } from "../shared/contracts";
-import { messages } from "./messages";
-import { Viewport, ViewportButton } from "./viewport";
+import { BrowserHeader } from "./browser-header";
+import { DialogOverlay } from "./dialog-overlay";
 import { InputBar } from "./input-bar";
+import { messages } from "./messages";
 import { SpacesList } from "./spaces-list";
 import { TabsModal } from "./tabs-modal";
+import { Viewport, type ViewportProps } from "./viewport";
 
-interface FrameState {
-  dataBase64: string;
-  mimeType: string;
-  width: number;
-  height: number;
+type PageState = Extract<EgoStreamEvent, { type: "state" }>;
+type Screen = Pick<PluginScreenProps, "theme" | "layout">;
+
+function useAction(initialBusy: boolean) {
+  const [busy, setBusy] = useState(initialBusy);
+  const toast = useToast();
+  const currentToast = useRef(toast);
+  currentToast.current = toast;
+  const run = useCallback(async (action: () => Promise<void>) => {
+    setBusy(true);
+    try { await action(); }
+    catch (error) { currentToast.current.error(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }, []);
+  return { busy, run };
 }
-
-interface BrowserState {
-  url: string;
-  title: string;
-  canGoBack: boolean;
-  canGoForward: boolean;
-  dialog: EgoDialog | null;
-  emulation: "desktop" | "mobile" | null;
-  controlled: boolean;
-}
-
-const EMPTY_STATE: BrowserState = {
-  url: "",
-  title: "",
-  canGoBack: false,
-  canGoForward: false,
-  dialog: null,
-  emulation: null,
-  controlled: false,
-};
 
 export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
   const { t } = useTranslation(messages);
-  const toast = useToast();
+  const { busy, run } = useAction(false);
   const status = useRpc(egoStatusRpc);
   const createSpace = useRpc(egoSpaceCreateRpc);
-  const controlSpace = useRpc(egoSpaceControlRpc);
   const closeSpace = useRpc(egoSpaceCloseRpc);
-  const listTabs = useRpc(egoTabsListRpc);
-  const tabAction = useRpc(egoTabActionRpc);
-  const navigate = useRpc(egoNavigateRpc);
-  const sendInput = useRpc(egoInputRpc);
-  const emulation = useRpc(egoEmulationRpc);
-
-  const [spaceId, setSpaceId] = useState<number | null>(
-    params?.spaceId ? Number(params.spaceId) : null,
-  );
-  const [targetId, setTargetId] = useState<string | null>(null);
-  const [tabs, setTabs] = useState<EgoTab[]>([]);
-  const [frame, setFrame] = useState<FrameState | null>(null);
-  const [browser, setBrowser] = useState<BrowserState>(EMPTY_STATE);
-  const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
-  const [busy, setBusy] = useState(false);
   const [available, setAvailable] = useState<boolean | null>(null);
-  const [showSpaces, setShowSpaces] = useState(params?.spaceId ? false : layout.compact);
-  const [showTabs, setShowTabs] = useState(false);
-  const [zoomReset, setZoomReset] = useState(0);
-  const openGenerationRef = useRef(0);
-  const mobilePresetRef = useRef<Set<number>>(new Set());
+  const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
+  const [spaceId, setSpaceId] = useState<number | null>(null);
+  const [active, setActive] = useState<number | null>(null);
+  useSubscription(egoSummarySubscription, {}, setSummary);
 
-  // Probe worker availability once on mount and when a space is opened.
   useEffect(() => {
     let cancelled = false;
-    void status({}).then((result) => {
+    void status({}).then(result => {
       if (!cancelled) setAvailable(result.available);
-    }).catch(() => {
-      if (!cancelled) setAvailable(false);
-    });
+    }).catch(() => { if (!cancelled) setAvailable(false); });
     return () => { cancelled = true; };
-  }, [status, spaceId]);
-
-  // Summary subscription drives the waiting badge and the spaces fallback list.
-  useSubscription(egoSummarySubscription, {}, (event) => {
-    setSummary(event);
-  });
-
-  const onStreamEvent = useCallback((event: EgoStreamEvent) => {
-    if (event.type === "frame") {
-      setFrame((prev) => ({
-        dataBase64: event.dataBase64,
-        mimeType: event.mimeType,
-        width: event.width > 0 ? event.width : (prev?.width ?? 0),
-        height: event.height > 0 ? event.height : (prev?.height ?? 0),
-      }));
-    } else if (event.type === "state") {
-      setBrowser({
-        url: event.url,
-        title: event.title,
-        canGoBack: event.canGoBack,
-        canGoForward: event.canGoForward,
-        dialog: event.dialog,
-        emulation: event.emulation,
-        controlled: event.controlled,
-      });
-      if (event.tabs.length > 0) setTabs(event.tabs);
-      if (event.activeTargetId) setTargetId(event.activeTargetId);
-    } else {
-      toast.error(event.message);
-    }
-  }, [toast]);
-
-  const streamInput = useMemo(() => {
-    if (spaceId === null || !targetId) return null;
-    return {
-      spaceId,
-      targetId,
-      quality: "medium" as const,
-      maxWidth: layout.compact ? 720 : 1280,
-      maxHeight: layout.compact ? 1280 : 900,
-    };
-  }, [spaceId, targetId, layout.compact]);
-
-  const openSpace = useCallback(async (id: number) => {
-    const generation = ++openGenerationRef.current;
-    setSpaceId(id);
-    setShowSpaces(false);
-    setTargetId(null);
-    setTabs([]);
-    setFrame(null);
-    setBrowser(EMPTY_STATE);
-    setBusy(true);
-    try {
-      await controlSpace({ spaceId: id, action: "take" });
-      if (openGenerationRef.current !== generation) {
-        return;
-      }
-      setBrowser((current) => ({ ...current, controlled: true }));
-      const result = await listTabs({ spaceId: id });
-      if (openGenerationRef.current !== generation) {
-        return;
-      }
-      setTabs(result.tabs);
-      setTargetId(result.activeTargetId ?? result.tabs[0]?.targetId ?? null);
-    } catch (error) {
-      if (openGenerationRef.current === generation) {
-        toast.error(String((error as Error).message || error));
-      }
-    } finally {
-      if (openGenerationRef.current === generation) {
-        setBusy(false);
-      }
-    }
-  }, [controlSpace, listTabs, toast]);
+  }, [status]);
 
   useEffect(() => {
-    if (!params?.spaceId) {
-      return;
-    }
-    const parsedId = Number(params.spaceId);
-    if (!Number.isFinite(parsedId)) {
-      return;
-    }
-    setShowSpaces(false);
-    void openSpace(parsedId);
-  }, [params?.spaceId, openSpace]);
-
-  // On compact layouts, default a freshly opened space to mobile emulation
-  // once, unless the user has already chosen desktop for that space.
-  useEffect(() => {
-    if (!layout.compact || spaceId === null || !targetId) return;
-    if (mobilePresetRef.current.has(spaceId)) return;
-    if (browser.emulation === "desktop") return;
-    mobilePresetRef.current.add(spaceId);
-    void emulation({ spaceId, targetId, preset: "mobile" }).catch(() => {});
-  }, [layout.compact, spaceId, targetId, browser.emulation, emulation]);
-
-  const run = useCallback(async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    try {
-      await fn();
-    } catch (error) {
-      toast.error(String((error as Error).message || error));
-    } finally {
-      setBusy(false);
-    }
-  }, [toast]);
-
-  const handleCreate = useCallback((name: string) => {
-    void run(async () => {
-      const result = await createSpace({ name });
-      await openSpace(result.space.id);
-    });
-  }, [run, createSpace, openSpace]);
-
-  const handleRelease = useCallback((id: number) => {
-    void run(async () => {
-      await controlSpace({ spaceId: id, action: "release", releaseMode: "restore" });
-      if (spaceId === id) setBrowser((current) => ({ ...current, controlled: false }));
-    });
-  }, [run, controlSpace, spaceId]);
-
-  const handleClose = useCallback((id: number) => {
-    void run(async () => {
-      await closeSpace({ spaceId: id });
-      if (spaceId === id) {
-        setSpaceId(null);
-        setTargetId(null);
-        setFrame(null);
-        setBrowser(EMPTY_STATE);
-      }
-    });
-  }, [run, closeSpace, spaceId]);
-
-  const handleNewTab = useCallback(() => {
-    if (spaceId === null) return;
-    void run(async () => {
-      const result = await tabAction({ spaceId, action: "create" });
-      setTabs(result.tabs);
-      if (result.targetId) setTargetId(result.targetId);
-    });
-  }, [run, tabAction, spaceId]);
-
-  const handleTabPress = useCallback((tab: EgoTab) => {
-    if (spaceId === null) return;
-    void run(async () => {
-      const result = await tabAction({ spaceId, action: "activate", targetId: tab.targetId });
-      setTabs(result.tabs);
-      setTargetId(tab.targetId);
-    });
-  }, [run, tabAction, spaceId]);
-
-  const handleTabClose = useCallback((tab: EgoTab) => {
-    if (spaceId === null) return;
-    void run(async () => {
-      const result = await tabAction({ spaceId, action: "close", targetId: tab.targetId });
-      setTabs(result.tabs);
-      if (tab.targetId === targetId) setTargetId(null);
-    });
-  }, [run, tabAction, spaceId, targetId]);
-
-  const handleNavigate = useCallback((action: "back" | "forward" | "reload") => {
-    if (spaceId === null || !targetId) return;
-    void run(async () => {
-      await navigate({ spaceId, targetId, action });
-    });
-  }, [run, navigate, spaceId, targetId]);
-
-  const handleGo = useCallback((url: string) => {
-    if (spaceId === null || !targetId) return;
-    void run(async () => {
-      await navigate({ spaceId, targetId, action: "goto", url });
-    });
-  }, [run, navigate, spaceId, targetId]);
-
-  const handleInput = useCallback((event: Parameters<typeof sendInput>[0]["event"]) => {
-    if (spaceId === null || !targetId) return;
-    void sendInput({ spaceId, targetId, event }).catch(() => { /* toast below */ });
-  }, [sendInput, spaceId, targetId]);
-
-  const handleEmulation = useCallback((preset: "desktop" | "mobile") => {
-    if (spaceId === null) return;
-    mobilePresetRef.current.add(spaceId);
-    void run(async () => {
-      await emulation({ spaceId, targetId: targetId ?? undefined, preset });
-      setBrowser((current) => ({ ...current, emulation: preset }));
-    });
-  }, [run, emulation, spaceId, targetId]);
-
-  const [dialogText, setDialogText] = useState("");
-  useEffect(() => {
-    setDialogText(browser.dialog?.defaultValue ?? "");
-  }, [browser.dialog]);
-
-  const handleDialog = useCallback((action: "accept" | "dismiss", promptText?: string) => {
-    if (spaceId === null || !targetId) return;
-    void sendInput({
-      spaceId,
-      targetId,
-      event: {
-        kind: "dialog",
-        action,
-        ...(promptText !== undefined ? { promptText } : {}),
-      },
-    }).catch(() => {});
-    setDialogText("");
-  }, [sendInput, spaceId, targetId]);
-
-  const styles = useMemo(() => ({
-    screen: { flex: 1, backgroundColor: theme.colors.surface0 },
-    header: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 6,
-      paddingHorizontal: layout.compact ? 8 : 12,
-      height: 44,
-      flexShrink: 0,
-      backgroundColor: theme.colors.surface1,
-      borderBottomWidth: 1,
-      borderBottomColor: theme.colors.border,
-    },
-    title: { color: theme.colors.foreground, fontSize: 14, fontWeight: "600" as const, flex: 1 },
-    tabPill: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 4,
-      paddingHorizontal: 9,
-      paddingVertical: 5,
-      borderRadius: 999,
-      backgroundColor: theme.colors.surface2,
-      borderWidth: 1,
-      borderColor: theme.colors.border,
-    },
-    donePill: {
-      paddingHorizontal: 12,
-      paddingVertical: 5,
-      borderRadius: 999,
-      backgroundColor: theme.colors.accent,
-    },
-    dialog: {
-      position: "absolute" as const,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      backgroundColor: theme.colors.surface2,
-      borderTopWidth: 1,
-      borderTopColor: theme.colors.border,
-      padding: layout.compact ? 8 : 12,
-      gap: 8,
-    },
-    dialogText: { color: theme.colors.foreground, fontSize: 13 },
-    dialogField: {
-      color: theme.colors.foreground,
-      borderColor: theme.colors.border,
-      borderWidth: 1,
-      borderRadius: 8,
-      paddingHorizontal: 8,
-      paddingVertical: 5,
-      fontSize: 13,
-      backgroundColor: theme.colors.surface0,
-    },
-    dialogButton: {
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      borderRadius: 8,
-      backgroundColor: theme.colors.accent,
-    },
-    dialogButtonText: { color: theme.colors.accentForeground, fontSize: 12 },
-  }), [theme, layout.compact]);
+    const id = Number(params?.spaceId);
+    if (params?.spaceId && Number.isSafeInteger(id) && id >= 0) setSpaceId(id);
+  }, [params?.spaceId]);
 
   if (available === null) return <Loading />;
-  if (available === false) {
+  if (!available) {
     return (
-      <View style={styles.screen}>
-        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
-          <Icon name="Globe" size={28} color={theme.colors.foregroundMuted} />
-          <Text style={{ color: theme.colors.foregroundMuted }}>
-            {t("notAvailable")}
-          </Text>
-        </View>
+      <View style={{
+        flex: 1, alignItems: "center", justifyContent: "center", gap: 10, backgroundColor: theme.colors.surface0,
+      }}>
+        <Icon name="Globe" size={28} color={theme.colors.foregroundMuted} />
+        <Text style={{ color: theme.colors.foregroundMuted }}>{t("notAvailable")}</Text>
       </View>
     );
   }
-
-  const spaces = (summary?.spaces && summary.spaces.length > 0)
-    ? summary.spaces
-    : (summary?.waitingSpaces ?? []).map((space) => ({
-      ...space,
-      ownership: "agentDelegatedToUser" as const,
-    }));
-
-  if (showSpaces || spaceId === null) {
+  if (spaceId !== null) {
     return (
-      <View style={styles.screen}>
-        <View style={{ flex: 1 }}>
-          <SpacesList
-            theme={theme}
-            compact={layout.compact}
-            spaces={spaces}
-            activeSpaceId={spaceId}
-            busy={busy}
-            onCreate={handleCreate}
-            onSelect={openSpace}
-            onClose={handleClose}
-          />
-        </View>
-      </View>
+      <BrowserSession key={spaceId} spaceId={spaceId} theme={theme} layout={layout}
+        onBack={controlled => {
+          setActive(controlled ? spaceId : null);
+          setSpaceId(null);
+        }} />
     );
   }
 
+  if (!summary) return <Loading />;
+  const spaces = summary.spaces.length ? summary.spaces : summary.waitingSpaces.map(space => ({
+    ...space, ownership: "agentDelegatedToUser" as const,
+  }));
   return (
-    <View style={styles.screen}>
-      <View style={styles.header}>
-        <ViewportButton
-          icon="Layers"
-          label={t("spaces")}
-          theme={theme}
-          compact={layout.compact}
-          onPress={() => setShowSpaces(true)}
-        />
-        <Text style={styles.title} numberOfLines={1}>
-          {browser.title || browser.url || t("title")}
-        </Text>
-        <Pressable
-          accessibilityLabel={t("tabs")}
-          onPress={() => setShowTabs(true)}
-          style={styles.tabPill}
-        >
-          <Icon name="Copy" size={14} color={theme.colors.foregroundMuted} />
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-            {String(tabs.length)}
-          </Text>
-        </Pressable>
-        {browser.controlled ? (
-          <Pressable
-            accessibilityLabel={t("done")}
-            disabled={busy}
-            onPress={() => handleRelease(spaceId)}
-            style={[styles.donePill, { opacity: busy ? 0.5 : 1 }]}
-          >
-            <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-              {t("done")}
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-
-      <Viewport
-        frame={frame}
-        theme={theme}
-        compact={layout.compact}
-        controlled={browser.controlled}
-        resetKey={targetId ? `${targetId}:${zoomReset}` : undefined}
-        onInput={handleInput}
-      />
-
-      {streamInput ? (
-        <StreamBridge input={streamInput} onEvent={onStreamEvent} />
-      ) : null}
-
-      {browser.dialog ? (
-        <View style={styles.dialog}>
-          <Text style={styles.dialogText}>{browser.dialog.message}</Text>
-          {browser.dialog.kind === "prompt" ? (
-            <TextInput
-              style={styles.dialogField}
-              value={dialogText}
-              onChangeText={setDialogText}
-              placeholder={t("dialogPrompt")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-            />
-          ) : null}
-          <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-            <Pressable
-              onPress={() => handleDialog("dismiss")}
-              style={[styles.dialogButton, { backgroundColor: theme.colors.surface1 }]}
-            >
-              <Text style={[styles.dialogButtonText, { color: theme.colors.foreground }]}>
-                {t("dismissDialog")}
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => handleDialog(
-                "accept",
-                browser.dialog?.kind === "prompt" ? dialogText : undefined,
-              )}
-              style={styles.dialogButton}
-            >
-              <Text style={styles.dialogButtonText}>
-                {t("acceptDialog")}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
-
-      <InputBar
-        theme={theme}
-        compact={layout.compact}
-        disabled={spaceId === null || busy || !browser.controlled}
-        canGoBack={browser.canGoBack}
-        canGoForward={browser.canGoForward}
-        currentUrl={browser.url}
-        emulation={browser.emulation}
-        onNavigate={handleNavigate}
-        onGo={handleGo}
-        onInput={handleInput}
-        onToggleEmulation={handleEmulation}
-        onNewTab={handleNewTab}
-        onResetZoom={() => setZoomReset((value) => value + 1)}
-      />
-
-      <TabsModal
-        visible={showTabs}
-        theme={theme}
-        tabs={tabs}
-        activeTargetId={targetId}
-        onClose={() => setShowTabs(false)}
-        onSelect={handleTabPress}
-        onCloseTab={handleTabClose}
-        onNewTab={handleNewTab}
-      />
-    </View>
+    <SpacesList theme={theme} compact={layout.compact} spaces={spaces} activeSpaceId={active}
+      busy={busy} onSelect={setSpaceId}
+      onCreate={name => void run(async () => {
+        const result = await createSpace({ name });
+        setSpaceId(result.space.id);
+      })}
+      onClose={id => void run(async () => {
+        await closeSpace({ spaceId: id });
+        if (id === active) setActive(null);
+      })} />
   );
 }
 
-/** Mounts the frame stream only while a space and tab are selected. */
-function StreamBridge({
-  input,
-  onEvent,
-}: {
-  input: {
-    spaceId: number;
-    targetId: string;
-    quality: "low" | "medium" | "high";
-    maxWidth?: number;
-    maxHeight?: number;
-  };
-  onEvent(event: EgoStreamEvent): void;
-}) {
-  useSubscription(egoStreamSubscription, input, onEvent);
-  return null;
+interface SessionProps extends Screen {
+  spaceId: number;
+  onBack(controlled: boolean): void;
+}
+
+function BrowserSession({ spaceId, theme, layout, onBack }: SessionProps) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const control = useRpc(egoSpaceControlRpc);
+  const listTabs = useRpc(egoTabsListRpc);
+  const changeTab = useRpc(egoTabActionRpc);
+  const navigate = useRpc(egoNavigateRpc);
+  const sendInput = useRpc(egoInputRpc);
+  const emulate = useRpc(egoEmulationRpc);
+  const [controlled, setControlled] = useState(false);
+  const { busy, run } = useAction(true);
+  const [targetId, setTarget] = useState<string | null>(null);
+  const [tabs, setTabs] = useState<EgoTab[]>([]);
+  const [showTabs, setShowTabs] = useState(false);
+  const [page, setPage] = useState<PageState | null>(null);
+  const [focus, setFocus] = useState<EgoFocusedInput | null>(null);
+  const [zoomReset, setZoomReset] = useState(0);
+  const latestTap = useRef(0);
+  const preferred = useRef<"mobile" | "desktop" | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void run(async () => {
+      const taken = await control({ spaceId, action: "take" });
+      if (cancelled || !taken.ok) return;
+      setControlled(true);
+      const result = await listTabs({ spaceId });
+      if (cancelled) return;
+      setTabs(result.tabs);
+      setTarget(result.activeTargetId ?? result.tabs[0]?.targetId ?? null);
+    });
+    return () => { cancelled = true; latestTap.current++; };
+  }, [control, listTabs, run, spaceId]);
+
+  useEffect(() => {
+    if (!controlled || !targetId) return;
+    const preset = preferred.current ?? (layout.compact ? "mobile" : null);
+    if (preset) void emulate({ spaceId, targetId, preset }).catch(() => {});
+  }, [controlled, targetId, spaceId, layout.compact, emulate]);
+
+  function tabAction(action: "create" | "activate" | "close", tab?: EgoTab) {
+    if (!controlled || busy) return;
+    void run(async () => {
+      const result = await changeTab({ spaceId, action, targetId: tab?.targetId });
+      setTabs(result.tabs);
+      const next = action === "close" && tab?.targetId !== targetId ? targetId
+        : action !== "close" && result.targetId ? result.targetId
+        : result.activeTargetId ?? result.tabs[0]?.targetId ?? null;
+      if (next !== targetId) {
+        latestTap.current++;
+        setFocus(null);
+        setPage(null);
+        setTarget(next);
+      }
+    });
+  }
+
+  async function handleInput(event: EgoInputEvent) {
+    if (!controlled || !targetId) return false;
+    // Tab can move focus into a different field, so it must invalidate stale
+    // focus responses just like taps do.
+    const tracksFocus = event.kind === "tap" || event.kind === "doubleTap"
+      || (event.kind === "keyPress" && event.key === "Tab");
+    const request = tracksFocus ? ++latestTap.current : null;
+    try {
+      const result = await sendInput({ spaceId, targetId, event });
+      if (result.ok && request === latestTap.current && result.focusedInput) {
+        setFocus(result.focusedInput);
+      }
+      if (result.ok) return true;
+    } catch { /* Keep input and RPC payloads out of error messages. */ }
+    if (event.kind !== "wheel") toast.error(t("inputFailed"));
+    return false;
+  }
+
+  function go(action: "goto" | "back" | "forward" | "reload", url?: string) {
+    if (!targetId) return;
+    latestTap.current++;
+    void run(async () => {
+      const result = await navigate({ spaceId, targetId, action, url });
+      if (!result.ok) toast.error(result.reason || t("streamError"));
+    });
+  }
+
+  const newTab = () => tabAction("create");
+  return (
+    <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined}
+      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      <BrowserHeader theme={theme} title={page?.title ?? ""} url={page?.url ?? ""}
+        tabCount={tabs.length} controlled={controlled} busy={busy}
+        onBack={() => onBack(controlled)} onTabs={() => setShowTabs(true)}
+        onDone={() => void run(async () => {
+          const result = await control({ spaceId, action: "release", releaseMode: "restore" });
+          if (result.ok) {
+            latestTap.current++;
+            setFocus(null);
+            setControlled(false);
+          }
+        })} />
+      {targetId ? (
+        <StreamViewport key={targetId} spaceId={spaceId} targetId={targetId} layout={layout}
+          theme={theme} controlled={controlled} resetKey={String(zoomReset)}
+          onInput={handleInput} onPage={state => {
+            setPage(state);
+            if (state.tabs.length) setTabs(state.tabs);
+          }} />
+      ) : busy ? <Loading /> : (
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+          {controlled && <Pressable onPress={newTab} accessibilityRole="button" style={{
+            minHeight: 44, justifyContent: "center", paddingHorizontal: 18,
+            backgroundColor: theme.colors.accent, borderRadius: 22,
+          }}>
+            <Text style={{ color: theme.colors.accentForeground }}>{t("newTab")}</Text>
+          </Pressable>}
+        </View>
+      )}
+      <InputBar key={targetId + ":" + controlled} theme={theme} compact={layout.compact}
+        disabled={busy || !controlled || !targetId} canGoBack={!!page?.canGoBack}
+        canGoForward={!!page?.canGoForward} currentUrl={page?.url ?? ""}
+        emulation={page?.emulation ?? null} focusedInput={focus} onInput={handleInput}
+        onNavigate={go} onGo={url => go("goto", url)} onNewTab={newTab}
+        onToggleEmulation={preset => void run(async () => {
+          if (!targetId) return;
+          await emulate({ spaceId, targetId, preset });
+          preferred.current = preset;
+        })}
+        onResetZoom={() => setZoomReset(value => value + 1)}
+        onCancelPendingFocus={() => { latestTap.current++; }} />
+      {controlled && page?.dialog && (
+        <DialogOverlay theme={theme} dialog={page.dialog} onInput={handleInput} />
+      )}
+      <TabsModal visible={showTabs} theme={theme} tabs={tabs} activeTargetId={targetId}
+        disabled={busy || !controlled} onClose={() => setShowTabs(false)} onNewTab={newTab}
+        onSelect={tab => tabAction("activate", tab)} onCloseTab={tab => tabAction("close", tab)} />
+    </KeyboardAvoidingView>
+  );
+}
+
+interface StreamProps extends Screen, Pick<ViewportProps, "controlled" | "resetKey" | "onInput"> {
+  spaceId: number;
+  targetId: string;
+  onPage(page: PageState): void;
+}
+
+/** Keep frame-rate updates local so they never rerender the dock or interrupt typing. */
+function StreamViewport({ spaceId, targetId, layout, onPage, ...props }: StreamProps) {
+  const toast = useToast();
+  const [frame, setFrame] = useState<ViewportProps["frame"]>(null);
+  useSubscription(egoStreamSubscription, {
+    spaceId, targetId, quality: "medium",
+    maxWidth: layout.compact ? 780 : 1280,
+    maxHeight: layout.compact ? 1688 : 900,
+  }, event => {
+    if (event.type === "frame") {
+      setFrame(previous => ({
+        dataBase64: event.dataBase64, mimeType: event.mimeType,
+        width: event.width || previous?.width || 0, height: event.height || previous?.height || 0,
+      }));
+    } else if (event.type === "state") onPage(event);
+    else toast.error(event.message);
+  });
+  return <Viewport {...props} frame={frame} compact={layout.compact} />;
 }

@@ -1,4 +1,5 @@
-import type { EgoOwnership, EgoTaskSpace } from "../shared/contracts";
+import type { SpaceOwnerStore } from "./space-owners";
+import { SpaceListSchema, type EgoSummaryEvent, type EgoOwnership, type EgoTaskSpace } from "../shared/contracts";
 import type { EgoMobileSettings } from "../shared/settings";
 import type { WorkerBridge } from "./worker-manager";
 
@@ -12,24 +13,18 @@ export interface HandoffNotificationInput {
 
 export interface HandoffWatcherDeps {
   bridge: WorkerBridge;
+  owners?: SpaceOwnerStore;
   settings: () => EgoMobileSettings;
   /** Suppresses notifications for spaces Ego Mobile itself released moments ago. */
   wasSelfReleased: (spaceId: number) => boolean;
   notify: (input: HandoffNotificationInput) => unknown | Promise<unknown>;
   onSummary: (summary: HandoffSummary) => void;
   /** Override for tests. */
-  now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
-export interface HandoffSummary {
-  available: boolean;
-  waitingCount: number;
-  totalSpaces: number;
-  waitingSpaces: Array<{ id: number; name: string; recentTabTitles: string[] }>;
-  spaces: EgoTaskSpace[];
-}
+export type HandoffSummary = Omit<EgoSummaryEvent, "type">;
 
 const OWNERSHIP_ORDER: Record<EgoOwnership, number> = {
   agentDelegatedToUser: 0,
@@ -58,7 +53,7 @@ const OFFLINE_BACKOFF_FACTOR = 4;
 const OFFLINE_BACKOFF_CAP_MS = 60_000;
 
 export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
-  const now = deps.now ?? (() => Date.now());
+  const { owners } = deps;
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = deps.clearTimer ?? ((timer) => clearTimeout(timer));
 
@@ -85,10 +80,12 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
   async function pollOnce(): Promise<HandoffSummary | null> {
     if (polling) return polling;
     polling = (async () => {
-      let spaces: EgoTaskSpace[] | null = null;
+      let spaces: EgoTaskSpace[];
+      try { owners?.syncFromDisk(); } catch { /* retry before publishing */ }
+      const revision = owners?.revision;
       try {
-        const result = await deps.bridge.request<{ spaces: EgoTaskSpace[] }>("GET", "/spaces");
-        spaces = result.spaces || [];
+        const result = await deps.bridge.request("GET", "/spaces");
+        spaces = SpaceListSchema.parse(result).spaces;
         offline = false;
       } catch {
         // Offline: back off quietly, never spam logs (G9).
@@ -97,6 +94,16 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
         return null;
       }
 
+      const liveIds = new Set(spaces.map((space) => space.id));
+      try {
+        owners?.syncFromDisk();
+        // A create or CLI write during the request can be newer than the list.
+        if (owners && revision === owners.revision) owners.prune(liveIds);
+        spaces = spaces.map(space => ({ ...space, ownerAgentId: owners?.get(space.id) ?? null }));
+      } catch {
+        // Invalid external JSON must never leak stale banners or block global notifications.
+        spaces = spaces.map(space => ({ ...space, ownerAgentId: null }));
+      }
       const waiting = spaces.filter((space) => space.ownership === "agentDelegatedToUser");
       if (!seeded) {
         // First successful poll seeds without firing notifications for
@@ -104,7 +111,6 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
         for (const space of spaces) knownOwnership.set(space.id, space.ownership);
         seeded = true;
       } else {
-        const liveIds = new Set(spaces.map((space) => space.id));
         for (const id of [...knownOwnership.keys()]) {
           if (!liveIds.has(id)) knownOwnership.delete(id);
         }
@@ -138,6 +144,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
         waitingSpaces: waiting.map((space) => ({
           id: space.id,
           name: space.name,
+          ownerAgentId: space.ownerAgentId,
           recentTabTitles: space.recentTabTitles || [],
         })),
         spaces: sortSpaces(spaces),

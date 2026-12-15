@@ -1,0 +1,168 @@
+// Embedded in the worker by buildWorkerScript. Runs inside ego-browser nodejs.
+export const targetRoutes = String.raw`
+      if (method === "POST" && pathname === "/cdp") {
+        const body = await readBody(req);
+        const spaceId = parseSpaceId(body.spaceId);
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        const methodName = String(body.method || "");
+        const targetId = body.targetId !== undefined ? parseTargetId(body.targetId) : null;
+        if (body.targetId !== undefined && targetId === null) {
+          sendJson(res, 400, { error: "invalid targetId" });
+          return;
+        }
+        // A click blocked by a synchronous dialog may still hold the space mutex.
+        // The live session already identifies the tab, so dismissal can unblock it.
+        const stream = streams.get(spaceId + ":" + targetId);
+        if (methodName === "Page.handleJavaScriptDialog" && stream?.dialog && stream.sessionId) {
+          const result = await sendCDP(spaceId, methodName, body.params || {}, stream.sessionId);
+          sendJson(res, 200, { result: result ?? null });
+          return;
+        }
+        const outcome = await withSpace(spaceId, async () => {
+          let sessionId = body.sessionId;
+          if (targetId !== null) {
+            sessionId = await resolveTargetSessionUnlocked(spaceId, targetId);
+            if (sessionId === null) {
+              return { status: 404, body: { error: "target_not_in_space" } };
+            }
+          } else {
+            await ego.useTaskSpace(spaceId);
+          }
+          const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId);
+          return { status: 200, body: { result: result === undefined ? null : result } };
+        });
+        sendJson(res, outcome.status, outcome.body);
+        return;
+      }
+      if (method === "GET" && pathname === "/emulation") {
+        const spaceId = parseSpaceId(url.searchParams.get("spaceId"));
+        const preset = url.searchParams.get("preset") || "desktop";
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        const targetId = parseTargetId(url.searchParams.get("targetId"));
+        // Space-wide desktop clear without targetId mirrors controller clearEmulation.
+        if (targetId === null) {
+          if (preset !== "desktop") { sendJson(res, 400, { error: "invalid targetId" }); return; }
+          await withSpace(spaceId, async () => {
+            await clearSpaceEmulationsUnlocked(spaceId);
+            return { status: 200, body: { ok: true, preset: "desktop" } };
+          });
+          sendJson(res, 200, { ok: true, preset: "desktop" });
+          return;
+        }
+        const key = spaceId + ":" + targetId;
+        const outcome = await withSpace(spaceId, async () => {
+          const sessionId = await resolveTargetSessionUnlocked(spaceId, targetId);
+          if (sessionId === null) {
+            return { status: 404, body: { error: "target_not_in_space" } };
+          }
+          if (preset === "mobile") {
+            await sendCDP(spaceId, "Emulation.setDeviceMetricsOverride", {
+              width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+            }, sessionId);
+            activeEmulations.set(key, { spaceId, targetId, sessionId, preset: "mobile" });
+            const stream = streams.get(key);
+            if (stream) {
+              stream.emulation = "mobile";
+              stream.lastWidth = 390;
+              stream.lastHeight = 844;
+              stream.sendState();
+              stream.capture();
+            }
+          } else {
+            await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId)
+              .catch(() => {});
+            activeEmulations.delete(key);
+            const stream = streams.get(key);
+            if (stream) {
+              stream.emulation = "desktop";
+              // Reset so the next capture re-reads real CSS viewport dimensions.
+              stream.lastWidth = 0;
+              stream.lastHeight = 0;
+              stream.sendState();
+              stream.capture();
+            }
+          }
+          return { status: 200, body: { ok: true, preset } };
+        });
+        sendJson(res, outcome.status, outcome.body);
+        return;
+      }
+      if (method === "GET" && pathname === "/events") {
+        const spaceId = parseSpaceId(url.searchParams.get("spaceId"));
+        const targetId = parseTargetId(url.searchParams.get("targetId"));
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        if (targetId === null) { sendJson(res, 400, { error: "invalid targetId" }); return; }
+        const format = url.searchParams.get("format") === "jpeg" ? "jpeg" : "webp";
+        const quality = Math.min(100, Math.max(1, Number(url.searchParams.get("quality")) || 60));
+        const maxWidth = Number(url.searchParams.get("maxWidth")) || 0;
+        const maxHeight = Number(url.searchParams.get("maxHeight")) || 0;
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        res.write(": connected\n\n");
+        const stream = await openStream(spaceId, targetId, format, quality, maxWidth, maxHeight, res);
+        req.on("close", () => { stopStream(stream.key); });
+        return;
+      }
+`;
+
+export const cdpSource = String.raw`
+  // --- CDP correlation -----------------------------------------------------
+  let nextId = 1;
+  const pending = new Map();
+  const eventHandlers = new Set();
+
+  ego.onCDPMessage = (raw) => {
+    let msg;
+    try {
+      msg = typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    if (typeof msg.id === "number" && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new Error(String((msg.error && msg.error.message) || "CDP error")));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+    for (const handler of [...eventHandlers]) {
+      try { handler(msg); } catch {}
+    }
+  };
+  ego.onSendCDPMessageError = (err) => {
+    // Fire-and-forget send failures carry no id; keep the message out of logs.
+    void err;
+  };
+
+  function sendCDP(spaceId, method, params, sessionId) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("CDP timeout: " + method));
+      }, CDP_TIMEOUT_MS);
+      pending.set(id, { resolve, reject, timer });
+      const obj = { id, method, params: params || {} };
+      if (sessionId !== undefined && sessionId !== null) obj.sessionId = sessionId;
+      const json = JSON.stringify(obj);
+      try {
+        if (ego.sendCDPMessage.length === 1) ego.sendCDPMessage(json);
+        else ego.sendCDPMessage(spaceId, json);
+      } catch (err) {
+        pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  }
+
+`;

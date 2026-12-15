@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sleep, spawnFakeWorker, waitFor, type WorkerEvent } from "./worker-harness";
 import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "./worker-source";
 
 const script = buildWorkerScript();
@@ -18,7 +19,7 @@ test("worker script is syntactically valid ESM", () => {
   const file = join(dir, "worker.mjs");
   writeFileSync(file, script);
   // Throws on syntax errors.
-  execFileSync(process.execPath, ["--check", file]);
+  try { execFileSync(process.execPath, ["--check", file]); } finally { rmSync(dir, { recursive: true }); }
 });
 
 test("worker keeps the HTTP server alive past idle gaps", () => {
@@ -73,223 +74,6 @@ test("worker passes optional string profileId to createTaskSpace and reads resul
   assert.match(script, /ego\.createTaskSpace\(name\)/);
   assert.match(script, /result\.id\s*\?\?\s*result\.spaceId/);
 });
-
-// --- Behavioral harness -----------------------------------------------------
-//
-// The generated worker runs inside "ego-browser nodejs" with a globalThis.ego
-// API. These tests spawn the real script under plain node with a fake ego and
-// drive its loopback HTTP/SSE surface, so frame dimensions, settle timing and
-// emulation state are verified end to end rather than by regex alone.
-
-interface WorkerEvent {
-  type: string;
-  sequence?: number;
-  width?: number;
-  height?: number;
-  dataBase64?: string;
-  emulation?: string | null;
-  [key: string]: unknown;
-}
-
-interface CdpCall {
-  method: string;
-  params?: Record<string, unknown>;
-  sessionId?: string | null;
-}
-
-interface FakeWorker {
-  child: ChildProcess;
-  dir: string;
-  token: string;
-  base: string;
-  calls(): CdpCall[];
-  count(method: string): number;
-  emitFrame(data: string, metadata?: Record<string, unknown>): void;
-  request(method: "GET" | "POST", path: string): Promise<{ status: number; body: any }>;
-  openSse(query: string, events: WorkerEvent[]): { close(): void };
-  dispose(): void;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(
-  predicate: () => boolean,
-  timeoutMs = 5000,
-  message = "condition",
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("timed out waiting for " + message);
-    await sleep(25);
-  }
-}
-
-function fakeEgoPreamble(configPath: string, workerPath: string, callsPath: string): string {
-  return `
-import { appendFileSync } from "node:fs";
-const callsPath = ${JSON.stringify(callsPath)};
-let shot = 0;
-globalThis.ego = {
-  async useTaskSpace() {},
-  async listTabs() {
-    return { tabs: [{ targetId: "t1", title: "Tab", url: "https://example.test/", active: true }] };
-  },
-  async listTaskSpaces() {
-    return { taskSpaces: [{ id: 1, name: "space", ownership: "agent" }] };
-  },
-  async getBrowserVersion() { return { currentVersion: "0.6.5" }; },
-  async createTaskSpace(name) { return { id: 2, name: String(name) }; },
-  async createTab(url) { return { targetId: "t2", url: url || "" }; },
-  async closeTaskSpace() { return {}; },
-  async setAgentTaskState() {},
-  sendCDPMessage(spaceId, json) {
-    const msg = JSON.parse(json);
-    appendFileSync(callsPath, JSON.stringify({
-      method: msg.method, params: msg.params || {}, sessionId: msg.sessionId ?? null,
-    }) + "\\n");
-    queueMicrotask(() => {
-      let result = {};
-      if (msg.method === "Target.attachToTarget") result = { sessionId: "sess-1" };
-      else if (msg.method === "Page.getLayoutMetrics") {
-        result = {
-          cssLayoutViewport: { clientWidth: 800, clientHeight: 600 },
-          layoutViewport: { clientWidth: 800, clientHeight: 600 },
-        };
-      } else if (msg.method === "Page.captureScreenshot") {
-        // Deliberately NO metadata: this is the root-cause payload shape.
-        result = { data: "SHOT" + (++shot) };
-      } else if (msg.method === "Runtime.evaluate") {
-        result = { result: { value: JSON.stringify({ href: "https://example.test/", title: "Tab" }) } };
-      } else if (msg.method === "Page.getNavigationHistory") {
-        result = { currentIndex: 0, entries: [{}, {}] };
-      }
-      globalThis.ego.onCDPMessage({ id: msg.id, result });
-    });
-  },
-};
-globalThis.__EGO_MOBILE_CONFIG = ${JSON.stringify(configPath)};
-process.stdin.setEncoding("utf8");
-let buf = "";
-process.stdin.on("data", (chunk) => {
-  buf += String(chunk);
-  let nl;
-  while ((nl = buf.indexOf("\\n")) !== -1) {
-    const line = buf.slice(0, nl).trim();
-    buf = buf.slice(nl + 1);
-    if (!line) continue;
-    const cmd = JSON.parse(line);
-    if (cmd.cmd === "frame") {
-      globalThis.ego.onCDPMessage({
-        sessionId: "sess-1",
-        method: "Page.screencastFrame",
-        params: {
-          data: cmd.data,
-          sessionId: "sess-1",
-          metadata: cmd.metadata || { mimeType: "image/webp", deviceWidth: 0, deviceHeight: 0 },
-        },
-      });
-    }
-  }
-});
-await import(${JSON.stringify("file://" + workerPath)});
-`;
-}
-
-async function spawnFakeWorker(): Promise<FakeWorker> {
-  const dir = mkdtempSync(join(tmpdir(), "ego-worker-behavior-"));
-  const workerPath = join(dir, "worker.mjs");
-  const configPath = join(dir, "config.json");
-  const readyPath = join(dir, "ready.json");
-  const callsPath = join(dir, "calls.log");
-  const token = "test-token";
-  writeFileSync(workerPath, script);
-  writeFileSync(configPath, JSON.stringify({
-    token, host: "127.0.0.1", readyPath, parentPid: 0, idleTimeoutMs: 90_000,
-  }));
-  const preamble = fakeEgoPreamble(configPath, workerPath, callsPath);
-  const child = spawn(process.execPath, ["--input-type=module", "-e", preamble], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-  const exit = new Promise<never>((_, reject) => {
-    child.on("exit", (code) => reject(new Error("worker exited early (" + code + "): " + stderr)));
-  });
-  exit.catch(() => {}); // handled here if it fires after the race below
-  await Promise.race([
-    (async () => {
-      const deadline = Date.now() + 10_000;
-      while (!existsSync(readyPath)) {
-        if (Date.now() > deadline) throw new Error("worker ready timeout: " + stderr);
-        await sleep(25);
-      }
-    })(),
-    exit,
-  ]);
-  const info = JSON.parse(readFileSync(readyPath, "utf8")) as { port: number };
-  const base = "http://127.0.0.1:" + info.port;
-
-  const calls = (): CdpCall[] => readFileSync(callsPath, "utf8")
-    .split("\n").filter(Boolean).map((line) => JSON.parse(line) as CdpCall);
-
-  return {
-    child, dir, token, base, calls,
-    count(method: string) {
-      return calls().filter((call) => call.method === method).length;
-    },
-    emitFrame(data: string, metadata?: Record<string, unknown>) {
-      child.stdin!.write(JSON.stringify({ cmd: "frame", data, metadata }) + "\n");
-    },
-    async request(method, path) {
-      const response = await fetch(base + path, {
-        method,
-        headers: { Authorization: "Bearer " + token },
-      });
-      const text = await response.text();
-      let body: unknown = null;
-      try { body = text ? JSON.parse(text) : null; } catch { body = text; }
-      return { status: response.status, body };
-    },
-    openSse(query: string, events: WorkerEvent[]) {
-      const controller = new AbortController();
-      void (async () => {
-        try {
-          const response = await fetch(base + "/events?" + query, {
-            headers: { Authorization: "Bearer " + token, Accept: "text/event-stream" },
-            signal: controller.signal,
-          });
-          if (!response.body) return;
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            buffer += decoder.decode(chunk.value, { stream: true });
-            let boundary = buffer.indexOf("\n\n");
-            while (boundary !== -1) {
-              const part = buffer.slice(0, boundary);
-              buffer = buffer.slice(boundary + 2);
-              for (const line of part.split("\n")) {
-                if (line.startsWith("data: ")) {
-                  try { events.push(JSON.parse(line.slice(6)) as WorkerEvent); } catch { /* partial */ }
-                }
-              }
-              boundary = buffer.indexOf("\n\n");
-            }
-          }
-        } catch { /* aborted */ }
-      })();
-      return { close: () => controller.abort() };
-    },
-    dispose() {
-      try { child.kill("SIGKILL"); } catch { /* gone */ }
-      rmSync(dir, { recursive: true, force: true });
-    },
-  };
-}
 
 test("settle capture preserves viewport dimensions and never spams on static pages", async () => {
   const worker = await spawnFakeWorker();
@@ -359,8 +143,7 @@ test("/emulation syncs stream state and clears the whole space without targetId"
     // Mobile preset updates the live stream's emulation and viewport size.
     const mobile = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile");
     assert.equal(mobile.status, 200);
-    assert.equal(mobile.body.ok, true);
-    assert.equal(mobile.body.preset, "mobile");
+    assert.deepEqual(mobile.body, { ok: true, preset: "mobile" });
     await waitFor(() => worker.count("Emulation.setDeviceMetricsOverride") === 1, 5000, "mobile override");
     await waitFor(
       () => events.some((event) => event.type === "state" && event.emulation === "mobile"),
@@ -376,7 +159,7 @@ test("/emulation syncs stream state and clears the whole space without targetId"
     const layoutBefore = worker.count("Page.getLayoutMetrics");
     const desktop = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=desktop");
     assert.equal(desktop.status, 200);
-    assert.equal(desktop.body.preset, "desktop");
+    assert.deepEqual(desktop.body, { ok: true, preset: "desktop" });
     await waitFor(() => worker.count("Emulation.clearDeviceMetricsOverride") === 1, 5000, "desktop clear");
     await waitFor(
       () => events.some((event) => event.type === "state" && event.emulation === "desktop"),
@@ -400,4 +183,105 @@ test("/emulation syncs stream state and clears the whole space without targetId"
   } finally {
     worker.dispose();
   }
+});
+
+test("/input/tap dispatches ordered clicks and inspects nested shadow focus without reading field values", async t => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  const cases = [
+    [true, "password", "PIN"], [true, "email", "a".repeat(60)], [true, "text", null],
+    [false, "text", null], [true, "text", null], [true, "text", null],
+    [false, "text", null], [false, "text", null],
+  ] as const;
+  for (const [x, [editable, inputType, placeholder]] of cases.entries()) {
+    const clickCount = x === 0 ? 2 : 1;
+    const response = await worker.request("POST", "/input/tap", {
+      spaceId: 1, targetId: "t1", x, y: 17, clickCount,
+    });
+    assert.deepEqual(response, {
+      status: 200, body: { ok: true, focusedInput: { editable, inputType, placeholder } },
+    });
+    const calls = worker.calls().slice(-3);
+    assert.equal(calls.pop()?.method, "Runtime.evaluate");
+    assert.deepEqual(calls, ["mousePressed", "mouseReleased"].map((type, j) => ({
+      method: "Input.dispatchMouseEvent", sessionId: "sess-1",
+      params: { type, x, y: 17, button: "left", buttons: 1 - j, clickCount },
+    })));
+  }
+  const count = worker.count("Input.dispatchMouseEvent");
+  const tap = { spaceId: 1, targetId: "t1", x: 0, y: 17, clickCount: 1 };
+  for (const invalid of [{ x: null }, { clickCount: 3 }, { targetId: "" }]) {
+    assert.equal((await worker.request("POST", "/input/tap", { ...tap, ...invalid })).status, 400);
+  }
+  assert.equal((await worker.request("POST", "/input/tap", { ...tap, targetId: "missing" })).status, 404);
+  assert.equal(worker.count("Input.dispatchMouseEvent"), count);
+});
+
+test("a dialog opened during a tap can be dismissed before the click finishes", { timeout: 5000 }, async t => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(() => events.some(event => event.type === "state"));
+  const target = { spaceId: 1, targetId: "t1" };
+  const tapped = worker.request("POST", "/input/tap", { ...target, x: 99, y: 10, clickCount: 1 });
+  await waitFor(() => events.some(event => !!event.dialog));
+  const result = await worker.request("POST", "/cdp", {
+    ...target, method: "Page.handleJavaScriptDialog", params: { accept: false },
+  });
+  assert.equal(result.status, 200);
+  assert.equal((await tapped).status, 200);
+  await waitFor(() => events.filter(event => event.type === "state").at(-1)?.dialog === null);
+});
+
+test("POST /input/focus returns focusedInput and rejects invalid or unknown targets", async t => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Move focus into the password field via tap first, then probe focus independently.
+  const tapped = await worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 0, y: 17, clickCount: 1,
+  });
+  assert.equal(tapped.status, 200);
+
+  const focused = await worker.request("POST", "/input/focus", { spaceId: 1, targetId: "t1" });
+  assert.deepEqual(focused, {
+    status: 200,
+    body: { ok: true, focusedInput: { editable: true, inputType: "password", placeholder: "PIN" } },
+  });
+
+  for (const invalid of [{ spaceId: -1, targetId: "t1" }, { spaceId: 1, targetId: "" }, { spaceId: "x", targetId: "t1" }]) {
+    assert.equal((await worker.request("POST", "/input/focus", invalid)).status, 400);
+  }
+  assert.equal((await worker.request("POST", "/input/focus", { spaceId: 1, targetId: "missing" })).status, 404);
+});
+
+test("mid-attach SSE disconnect cancels cleanly without leaking settleTimer or active screencast", async t => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.hold("Page.startScreencast");
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  await waitFor(() => worker.count("Page.startScreencast") === 1, 5000, "Page.startScreencast in flight");
+
+  // Disconnect while Page.startScreencast is still pending, then let CDP resolve.
+  sse.close();
+  await sleep(50);
+  await worker.release("Page.startScreencast");
+
+  await waitFor(() => worker.count("Target.detachFromTarget") === 1, 5000, "detach after mid-attach cancel");
+  assert.ok(worker.count("Page.stopScreencast") >= 1, "active screencast is stopped on cancel");
+
+  // Wait past SETTLE_FIRST_MS + SETTLE_TICK_MS to verify settleTimer never fires.
+  await sleep(450);
+  assert.equal(worker.count("Page.captureScreenshot"), 0, "no leaked settleTimer capture");
+  assert.equal(events.length, 0, "no events emitted after cancel");
+
+  // A subsequent stream on the same target still attaches and receives frames cleanly.
+  const freshEvents: WorkerEvent[] = [];
+  const sse2 = worker.openSse("spaceId=1&targetId=t1", freshEvents);
+  t.after(() => sse2.close());
+  await waitFor(() => freshEvents.some((event) => event.type === "frame"), 5000, "fresh stream frame");
 });

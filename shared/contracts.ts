@@ -1,83 +1,7 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export type NavigationResult =
-  | { ok: true; url: string }
-  | { ok: false; reason: string };
-
-const UNSAFE_INPUT = /[\u0000-\u001F\u007F\\]/u;
-const HAS_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/u;
-const IPV4 = /^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$/u;
-const IPV6 = /^[0-9A-Fa-f:.]+$/u;
-const DOMAIN_LABEL = /^(?:[\p{L}\p{N}])(?:[\p{L}\p{N}-]*[\p{L}\p{N}])?$/u;
-
-function standardIpv4(host: string): boolean {
-  return IPV4.test(host) && host.split(".").every(
-    octet => String(Number(octet)) === octet && Number(octet) <= 255,
-  );
-}
-
-function authorityOf(value: string): string {
-  return value.split(/[/?#]/u, 1)[0];
-}
-
-function urlResult(value: string): NavigationResult {
-  try {
-    const parsed = new URL(value);
-    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname) {
-      return { ok: false, reason: "Only HTTP and HTTPS links are allowed" };
-    }
-    const authority = authorityOf(value.slice(value.indexOf("://") + 3));
-    if (!authority) return { ok: false, reason: "The link is not valid" };
-    if (authority.includes("@")) {
-      return { ok: false, reason: "A link cannot include account information" };
-    }
-    if (authority.includes("%")) return { ok: false, reason: "The host has invalid encoding" };
-    if (IPV4.test(parsed.hostname) && !standardIpv4(authority.replace(/:[0-9]+$/u, ""))) {
-      return { ok: false, reason: "Enter IPv4 addresses in dotted decimal form" };
-    }
-    return { ok: true, url: parsed.href };
-  } catch {
-    return { ok: false, reason: "The link is not valid" };
-  }
-}
-
-/** Normalize a user-provided address or search phrase without opening a page. */
-export function normalizeNavigationUrl(raw: string): NavigationResult {
-  const input = raw.trim();
-  if (!input || input.length > 2048 || UNSAFE_INPUT.test(raw)) {
-    return { ok: false, reason: "Enter a valid address or search phrase" };
-  }
-  if (/^https?:\/\//iu.test(input)) return urlResult(input);
-  if (input.startsWith("//")) return { ok: false, reason: "Enter a complete HTTP or HTTPS address" };
-
-  if (!/\s/u.test(input)) {
-    const authority = authorityOf(input);
-    if (authority.includes("@")) return { ok: false, reason: "A link cannot include account information" };
-
-    if (authority.startsWith("[")) {
-      return urlResult("http://" + input);
-    }
-    if (authority.includes(":") && authority.split(":").length > 2 && IPV6.test(authority)) {
-      return urlResult("http://[" + authority + "]" + input.slice(authority.length));
-    }
-
-    const host = authority.replace(/:[0-9]+$/u, "");
-    if (host.replace(/\.$/u, "").toLowerCase() === "localhost" || IPV4.test(host)) {
-      return urlResult("http://" + input);
-    }
-
-    const labels = host.replace(/\.$/u, "").split(".");
-    const domain = labels.length > 1 && /\p{L}/u.test(labels[labels.length - 1])
-      && labels.every(label => DOMAIN_LABEL.test(label));
-    if (domain) return urlResult("https://" + input);
-  }
-  if (HAS_SCHEME.test(input)) return { ok: false, reason: "Only HTTP and HTTPS links are allowed" };
-
-  const search = new URL("https://www.google.com/search");
-  search.searchParams.set("q", input);
-  return { ok: true, url: search.href };
-}
+export { normalizeNavigationUrl, type NavigationResult } from "./navigation";
 
 // ---------------------------------------------------------------------------
 // Domain schemas
@@ -102,12 +26,15 @@ export const EgoTaskSpaceSchema = z.object({
   id: z.number(),
   name: z.string(),
   ownership: EgoOwnershipSchema,
+  ownerAgentId: z.string().nullable().optional(),
   profileId: z.string().nullable().optional(),
   profileName: z.string().nullable().optional(),
   recentTabTitles: z.array(z.string()).default([]),
   pinned: z.boolean().optional(),
 });
 export type EgoTaskSpace = z.infer<typeof EgoTaskSpaceSchema>;
+
+export const SpaceListSchema = z.object({ spaces: z.array(EgoTaskSpaceSchema) });
 
 export const EgoTabSchema = z.object({
   targetId: z.string(),
@@ -143,10 +70,17 @@ export const egoStatusRpc = defineRpc({
 export const egoSpaceCreateRpc = defineRpc({
   name: "ego.space.create",
   input: z.object({
+    agentId: z.string().optional(),
     profileId: z.string().optional(),
     name: z.string().optional(),
   }),
   output: z.object({ space: EgoTaskSpaceSchema }),
+});
+
+export const egoSpaceOwnerRpc = defineRpc({
+  name: "ego.space.owner",
+  input: z.object({ spaceId: z.number(), agentId: z.string().nullable() }),
+  output: z.object({ ok: z.boolean() }),
 });
 
 export const egoSpaceControlRpc = defineRpc({
@@ -221,6 +155,13 @@ export const EgoInputEventSchema = z.discriminatedUnion("kind", [
 ]);
 export type EgoInputEvent = z.infer<typeof EgoInputEventSchema>;
 
+export const EgoFocusedInputSchema = z.object({
+  editable: z.boolean(),
+  inputType: z.enum(["text", "password", "email", "url", "number", "search", "tel"]).default("text"),
+  placeholder: z.string().nullable().optional(),
+});
+export type EgoFocusedInput = z.infer<typeof EgoFocusedInputSchema>;
+
 export const egoInputRpc = defineRpc({
   name: "ego.input",
   input: z.object({
@@ -228,7 +169,11 @@ export const egoInputRpc = defineRpc({
     targetId: z.string(),
     event: EgoInputEventSchema,
   }),
-  output: z.object({ ok: z.boolean(), reason: z.string().nullable() }),
+  output: z.object({
+    ok: z.boolean(),
+    reason: z.string().nullable(),
+    focusedInput: EgoFocusedInputSchema.nullable().optional(),
+  }),
 });
 
 export const egoEmulationRpc = defineRpc({
@@ -299,6 +244,7 @@ export const EgoSummaryEventSchema = z.object({
     id: z.number(),
     name: z.string(),
     recentTabTitles: z.array(z.string()),
+    ownerAgentId: z.string().nullable().optional(),
   })),
   spaces: z.array(EgoTaskSpaceSchema).default([]),
 });

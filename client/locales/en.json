@@ -1,5 +1,5 @@
 {
-  "title": "Ego Browser",
+  "title": "Ego Mobile",
   "spaces": "Browser spaces",
   "openSpace": "Open space",
   "done": "Done",
@@ -38,7 +38,7 @@
   "retry": "Retry",
   "connecting": "Connecting to browser",
   "streamError": "Stream error",
-  "settings": "Ego Browser settings",
+  "settings": "Ego Mobile Settings",
   "settingsPath": "ego-browser path",
   "settingsPathHint": "Leave empty to use PATH",
   "settingsFormat": "Frame format",
@@ -62,5 +62,14 @@
   "resetZoom": "Reset zoom",
   "more": "More",
   "keyboard": "Keyboard",
-  "open": "Open"
+  "open": "Open",
+  "copyUrl": "Copy URL",
+  "copied": "URL copied",
+  "copyFailed": "Could not copy URL",
+  "hideText": "Hide text",
+  "showText": "Show text",
+  "closeKeyboard": "Close",
+  "spaceCount_one": "{{count}} space",
+  "spaceCount_other": "{{count}} spaces",
+  "inputFailed": "Could not send input"
 }

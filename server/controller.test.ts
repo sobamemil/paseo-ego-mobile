@@ -1,3 +1,4 @@
+import { z } from "zod";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createController } from "./controller";
@@ -14,10 +15,15 @@ const SETTINGS: EgoMobileSettings = {
   idleReleaseSeconds: 120,
 };
 
+const Body = z.object({
+  action: z.string().optional(), method: z.string().optional(), releaseMode: z.string().optional(),
+  targetId: z.string().optional(), params: z.record(z.string(), z.unknown()).optional(),
+}).loose().optional();
+
 interface Recorded {
   method: string;
   path: string;
-  body?: unknown;
+  body: z.infer<typeof Body>;
 }
 
 function fakeBridge(info: WorkerInfo | Error = { port: 1, pid: 1, nodeVersion: "v1", version: "0.6.5" }) {
@@ -28,27 +34,33 @@ function fakeBridge(info: WorkerInfo | Error = { port: 1, pid: 1, nodeVersion: "
       if (info instanceof Error) throw info;
       return info;
     },
-    async request<T = unknown>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-      calls.push({ method, path, body });
+    async request(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
+      calls.push({ method, path, body: Body.parse(body) });
+      if (path === "/input/tap") return {
+        ok: true, focusedInput: { editable: true, inputType: "password", placeholder: "PIN" },
+      };
+      if (path === "/input/focus") return {
+        ok: true, focusedInput: { editable: true, inputType: "password", placeholder: "Next" },
+      };
       if (path === "/spaces") {
         return {
           spaces: [
             { id: 1, name: "demo", ownership: "agentDelegatedToUser", recentTabTitles: [] },
             { id: 2, name: "other", ownership: "agent", recentTabTitles: [] },
           ],
-        } as T;
+        };
       }
       if (path.startsWith("/tabs")) {
-        return { tabs: [{ targetId: "t1", title: "Tab", url: "https://a.test/" }], activeTargetId: "t1" } as T;
+        return { tabs: [{ targetId: "t1", title: "Tab", url: "https://a.test/" }], activeTargetId: "t1" };
       }
-      if (path === "/space/create") return { space: { id: 9, name: "new", ownership: "user" } } as T;
-      if (path === "/space/control") return { ok: true, ownership: "user" } as T;
-      if (path === "/space/close") return { ok: true } as T;
-      if (path === "/tab/create") return { targetId: "t-new" } as T;
-      if (path === "/cdp" && (body as { method?: string })?.method === "Page.getNavigationHistory") {
-        return { result: { entries: [{ id: "h0" }, { id: "h1" }], currentIndex: 1 } } as T;
+      if (path === "/space/create") return { space: { id: 9, name: "new", ownership: "user" } };
+      if (path === "/space/control") return { ok: true, ownership: "user" };
+      if (path === "/space/close") return { ok: true };
+      if (path === "/tab/create") return { targetId: "t-new" };
+      if (path === "/cdp" && Body.parse(body)?.method === "Page.getNavigationHistory") {
+        return { result: { entries: [{ id: "h0" }, { id: "h1" }], currentIndex: 1 } };
       }
-      return { ok: true } as T;
+      return { ok: true };
     },
     openStream(query, _onEvent, _onError) {
       const entry = { query, closed: false };
@@ -101,9 +113,9 @@ test("take records original ownership and release restores it", async () => {
   const released = await controller.spaceControl({ spaceId: 1, action: "release" });
   assert.equal(released.ok, true);
   const releaseCall = fake.calls.find((call) => call.path === "/space/control"
-    && (call.body as { action?: string })?.action === "release");
+    && call.body?.action === "release");
   // Space 1 was agentDelegatedToUser, so release defaults to restore.
-  assert.equal((releaseCall?.body as { releaseMode?: string })?.releaseMode, "restore");
+  assert.equal(releaseCall?.body?.releaseMode, "restore");
   assert.equal(controller.wasSelfReleased(1), true);
 });
 
@@ -151,14 +163,14 @@ test("navigate normalizes goto urls and resolves history entries", async () => {
   assert.equal(bad.ok, false);
   const ok = await controller.navigate({ spaceId: 1, targetId: "t1", action: "goto", url: "example.test" });
   assert.equal(ok.ok, true);
-  const goto = fake.calls.find((call) => (call.body as { method?: string })?.method === "Page.navigate");
-  assert.equal((goto?.body as { targetId?: string })?.targetId, "t1");
-  assert.equal((goto?.body as { params?: { url?: string } })?.params?.url, "https://example.test/");
+  const goto = fake.calls.find((call) => call.body?.method === "Page.navigate");
+  assert.equal(goto?.body?.targetId, "t1");
+  assert.equal(goto?.body?.params?.url, "https://example.test/");
 
   const back = await controller.navigate({ spaceId: 1, targetId: "t1", action: "back" });
   assert.equal(back.ok, true);
-  const history = fake.calls.find((call) => (call.body as { method?: string })?.method === "Page.navigateToHistoryEntry");
-  assert.equal((history?.body as { params?: { entryId?: string } })?.params?.entryId, "h0");
+  const history = fake.calls.find((call) => call.body?.method === "Page.navigateToHistoryEntry");
+  assert.equal(history?.body?.params?.entryId, "h0");
 });
 
 test("input dispatches CDP mouse, text, key and dialog events", async () => {
@@ -169,24 +181,33 @@ test("input dispatches CDP mouse, text, key and dialog events", async () => {
   assert.equal(unowned.reason, "control lease required");
 
   await controller.spaceControl({ spaceId: 1, action: "take" });
-  await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "tap", x: 5, y: 6 } });
-  const presses = fake.calls.filter((call) => (call.body as { method?: string })?.method === "Input.dispatchMouseEvent");
+  for (const kind of ["tap", "doubleTap"] as const) {
+    const before = fake.calls.length;
+    const result = await controller.input({ spaceId: 1, targetId: "t1", event: { kind, x: 5, y: 6 } });
+    assert.deepEqual(fake.calls.slice(before), [{
+      method: "POST", path: "/input/tap",
+      body: { spaceId: 1, targetId: "t1", x: 5, y: 6, clickCount: kind === "tap" ? 1 : 2 },
+    }]);
+    assert.deepEqual(result.focusedInput, { editable: true, inputType: "password", placeholder: "PIN" });
+  }
+  await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "rightClick", x: 5, y: 6 } });
+  const presses = fake.calls.filter((call) => call.body?.method === "Input.dispatchMouseEvent");
   assert.equal(presses.length, 2);
-  assert.equal((presses[0].body as { targetId?: string })?.targetId, "t1");
-  assert.equal((presses[0].body as { params?: { type?: string } })?.params?.type, "mousePressed");
-  assert.equal((presses[1].body as { params?: { type?: string } })?.params?.type, "mouseReleased");
+  assert.equal(presses[0].body?.targetId, "t1");
+  assert.equal(presses[0].body?.params?.type, "mousePressed");
+  assert.equal(presses[1].body?.params?.type, "mouseReleased");
 
   await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "insertText", text: "hi" } });
-  const text = fake.calls.find((call) => (call.body as { method?: string })?.method === "Input.insertText");
-  assert.equal((text?.body as { params?: { text?: string } })?.params?.text, "hi");
+  const text = fake.calls.find((call) => call.body?.method === "Input.insertText");
+  assert.equal(text?.body?.params?.text, "hi");
 
   await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "keyPress", key: "Enter" } });
-  const keys = fake.calls.filter((call) => (call.body as { method?: string })?.method === "Input.dispatchKeyEvent");
+  const keys = fake.calls.filter((call) => call.body?.method === "Input.dispatchKeyEvent");
   assert.equal(keys.length, 2);
 
   await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "dialog", action: "accept" } });
-  const dialog = fake.calls.find((call) => (call.body as { method?: string })?.method === "Page.handleJavaScriptDialog");
-  assert.equal((dialog?.body as { params?: { accept?: boolean } })?.params?.accept, true);
+  const dialog = fake.calls.find((call) => call.body?.method === "Page.handleJavaScriptDialog");
+  assert.equal(dialog?.body?.params?.accept, true);
 });
 
 test("input wheel anchors at the viewport centre, not the corner", async () => {
@@ -197,9 +218,9 @@ test("input wheel anchors at the viewport centre, not the corner", async () => {
     spaceId: 1, targetId: "t1", event: { kind: "wheel", deltaX: 0, deltaY: 120 },
   });
   assert.equal(result.ok, true);
-  const wheel = fake.calls.find((call) => (call.body as { params?: { type?: string } })?.params?.type === "mouseWheel");
+  const wheel = fake.calls.find((call) => call.body?.params?.type === "mouseWheel");
   assert.ok(wheel, "wheel dispatches a mouseWheel event");
-  const params = (wheel?.body as { params?: { x?: number; y?: number; deltaY?: number } }).params;
+  const params = wheel.body?.params;
   assert.equal(params?.x, 200);
   assert.equal(params?.y, 300);
   assert.equal(params?.deltaY, 120);
@@ -243,4 +264,63 @@ test("dispose clears rooms and timers", async () => {
   controller.openStream({ spaceId: 1, targetId: "t1", quality: "low" }, () => {});
   await controller.dispose();
   assert.equal(fake.streams[0].closed, true);
+});
+
+test("a lost tap response never replays mouse events through CDP", async () => {
+  const fake = fakeBridge();
+  const request = fake.bridge.request;
+  let attempts = 0;
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/input/tap") {
+      attempts++;
+      throw new Error("lost response");
+    }
+    return request(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  await assert.rejects(controller.input({
+    spaceId: 1, targetId: "t1", event: { kind: "tap", x: 5, y: 6 },
+  }), /lost response/);
+  assert.equal(attempts, 1);
+  assert.ok(!fake.calls.some(call => call.path === "/cdp"));
+});
+
+test("keyPress Tab calls /input/focus and returns focusedInput", async () => {
+  const fake = fakeBridge();
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  const before = fake.calls.length;
+  const result = await controller.input({
+    spaceId: 1, targetId: "t1", event: { kind: "keyPress", key: "Tab" },
+  });
+  assert.deepEqual(result, {
+    ok: true,
+    reason: null,
+    focusedInput: { editable: true, inputType: "password", placeholder: "Next" },
+  });
+  const recent = fake.calls.slice(before);
+  assert.equal(recent.filter((call) => call.body?.method === "Input.dispatchKeyEvent").length, 2);
+  assert.deepEqual(recent.at(-1), {
+    method: "POST",
+    path: "/input/focus",
+    body: { spaceId: 1, targetId: "t1" },
+  });
+});
+
+test("keyPress Tab still returns ok: true when /input/focus fails", async () => {
+  const fake = fakeBridge();
+  const request = fake.bridge.request;
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/input/focus") throw new Error("focus probe failed");
+    return request(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  const result = await controller.input({
+    spaceId: 1, targetId: "t1", event: { kind: "keyPress", key: "Tab" },
+  });
+  assert.deepEqual(result, { ok: true, reason: null });
 });

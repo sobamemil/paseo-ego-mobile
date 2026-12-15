@@ -1,0 +1,181 @@
+// Embedded in the worker by buildWorkerScript. Runs inside ego-browser nodejs.
+export const spaceRoutes = String.raw`
+      if (method === "GET" && pathname === "/spaces") {
+        const result = await ego.listTaskSpaces();
+        // Only authoritative snapshots may trigger pruning of persistent owners.
+        if (!Array.isArray(result?.taskSpaces) || ownershipCode(result)) {
+          sendJson(res, 502, { error: "space list unavailable" });
+          return;
+        }
+        const spaces = result.taskSpaces.map((space) => ({
+          id: Number(space.id),
+          name: String(space.name || ""),
+          ownership: String(space.ownership || "agent"),
+          profileId: space.profileId == null ? null : String(space.profileId),
+          profileName: space.profileName == null ? null : String(space.profileName),
+          recentTabTitles: Array.isArray(space.recentTabTitles)
+            ? space.recentTabTitles.map(String) : [],
+          pinned: Boolean(space.pinned),
+        }));
+        sendJson(res, 200, { spaces });
+        return;
+      }
+      if (method === "GET" && pathname === "/profiles") {
+        const result = await ego.listProfiles();
+        const list = Array.isArray(result) ? result
+          : (result && Array.isArray(result.profiles)) ? result.profiles : [];
+        sendJson(res, 200, {
+          profiles: list.map((profile) => ({
+            id: String(profile.id), name: String(profile.name || profile.id),
+          })),
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/tabs") {
+        const spaceId = parseSpaceId(url.searchParams.get("spaceId"));
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        const result = await withSpace(spaceId, async () => {
+          await ego.useTaskSpace(spaceId);
+          return ego.listTabs();
+        });
+        const tabs = normalizeTabs(result);
+        sendJson(res, 200, {
+          tabs,
+          activeTargetId: (tabs.find((tab) => tab.active) || {}).targetId || null,
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/space/create") {
+        const body = await readBody(req);
+        const name = String(body.name || ("Ego Mobile " + new Date().toISOString()));
+        const profileId = typeof body.profileId === "string" ? body.profileId.trim() : "";
+        const result = profileId
+          ? await ego.createTaskSpace(name, profileId)
+          : await ego.createTaskSpace(name);
+        const code = ownershipCode(result);
+        if (code) { sendJson(res, 409, { error: code }); return; }
+        const id = Number(result && (result.id ?? result.spaceId)) || 0;
+        if (!id) { sendJson(res, 502, { error: "createTaskSpace returned no space id" }); return; }
+        sendJson(res, 200, { space: {
+          id,
+          name: (result && result.name) ? String(result.name) : name,
+          ownership: "agent",
+          recentTabTitles: [],
+        } });
+        return;
+      }
+      if (method === "POST" && pathname === "/space/control") {
+        const body = await readBody(req);
+        const spaceId = parseSpaceId(body.spaceId);
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        const action = String(body.action || "");
+        const releaseMode = String(body.releaseMode || "restore");
+        if (action === "take") {
+          const outcome = await withSpace(spaceId, async () => {
+            const space = await findSpace(spaceId);
+            const ownership = space ? String(space.ownership || "agent") : "agent";
+            if (!originalOwnerships.has(spaceId)) {
+              originalOwnerships.set(spaceId, ownership);
+            }
+            let result = null;
+            if (ownership === "agentDelegatedToUser") {
+              result = await ego.takeOverTaskSpace(spaceId);
+            } else if (ownership === "user") {
+              result = await ego.claimTaskSpace(spaceId);
+            }
+            const code = ownershipCode(result);
+            if (code) return { status: 409, body: { error: code } };
+            try { await ego.setAgentTaskState("Ego Mobile"); } catch {}
+            return { status: 200, body: { ok: true, ownership: "agent" } };
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+        if (action === "release") {
+          const outcome = await withSpace(spaceId, async () => {
+            await clearSpaceEmulationsUnlocked(spaceId);
+            const space = await findSpace(spaceId);
+            const currentOwnership = space ? String(space.ownership || "agent") : "agent";
+            const original = originalOwnerships.get(spaceId) ?? currentOwnership;
+            let result = null;
+            if (releaseMode === "restore" && original === "agentDelegatedToUser") {
+              result = await ego.handOffTaskSpace(spaceId);
+            } else if (releaseMode === "keep_user" || original === "user") {
+              result = await ego.completeTaskSpace(spaceId);
+            } else if (releaseMode === "hand_to_agent" || original === "agent") {
+              result = await ego.completeTaskSpace(spaceId);
+            } else {
+              result = await ego.handOffTaskSpace(spaceId);
+            }
+            const code = ownershipCode(result);
+            if (code && code !== "EGO_TASK_SPACE_NOT_FOUND") {
+              return { status: 409, body: { error: code } };
+            }
+            originalOwnerships.delete(spaceId);
+            const updated = await findSpace(spaceId);
+            const verifiedOwnership = updated ? String(updated.ownership || "agent") : "agent";
+            return { status: 200, body: { ok: true, ownership: verifiedOwnership } };
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+        sendJson(res, 400, { error: "bad action" });
+        return;
+      }
+      if (method === "POST" && pathname === "/space/close") {
+        const body = await readBody(req);
+        const spaceId = parseSpaceId(body.spaceId);
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        for (const key of [...streams.keys()]) {
+          if (key.indexOf(spaceId + ":") === 0) await stopStream(key);
+        }
+        const result = await withSpace(spaceId, async () => {
+          await clearSpaceEmulationsUnlocked(spaceId);
+          originalOwnerships.delete(spaceId);
+          return ego.closeTaskSpace(spaceId);
+        });
+        const code = ownershipCode(result);
+        // G10: a missing space on close is success, not failure.
+        sendJson(res, 200, { ok: !code || code === "EGO_TASK_SPACE_NOT_FOUND" });
+        return;
+      }
+      if (method === "POST" && pathname === "/tab/create") {
+        const body = await readBody(req);
+        const spaceId = parseSpaceId(body.spaceId);
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        const urlArg = body.url ? String(body.url) : undefined;
+        const result = await withSpace(spaceId, async () => {
+          await ego.useTaskSpace(spaceId);
+          return urlArg === undefined ? ego.createTab() : ego.createTab(urlArg);
+        });
+        const targetId = String((result && result.targetId) || "");
+        sendJson(res, 200, { targetId: targetId || null });
+        return;
+      }
+      if (method === "POST" && pathname === "/tab/action") {
+        const body = await readBody(req);
+        const spaceId = parseSpaceId(body.spaceId);
+        const targetId = parseTargetId(body.targetId);
+        if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
+        if (targetId === null) { sendJson(res, 400, { error: "invalid targetId" }); return; }
+        const action = String(body.action || "");
+        const tabs = await withSpace(spaceId, async () => {
+          await ego.useTaskSpace(spaceId);
+          if (action === "activate") {
+            await sendCDP(spaceId, "Target.activateTarget", { targetId }).catch(() => {});
+          } else if (action === "close") {
+            await sendCDP(spaceId, "Target.closeTarget", { targetId }).catch(() => {});
+            for (const key of [...streams.keys()]) {
+              if (key === spaceId + ":" + targetId) await stopStream(key);
+            }
+            activeEmulations.delete(spaceId + ":" + targetId);
+          }
+          return normalizeTabs(await ego.listTabs());
+        });
+        sendJson(res, 200, {
+          tabs,
+          activeTargetId: (tabs.find((tab) => tab.active) || {}).targetId || null,
+        });
+        return;
+      }
+`;

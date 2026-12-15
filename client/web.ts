@@ -33,7 +33,7 @@ export async function openExternal(url: string): Promise<void> {
  * Returns a disposer. No-ops on native, where FrameImage renders via RN Image.
  */
 export function attachFrameImage(
-  container: unknown,
+  container: { appendChild(child: unknown): void } | null,
   dataBase64: string,
   mimeType: string,
 ): () => void {
@@ -43,6 +43,6 @@ export function attachFrameImage(
   img.style.width = "100%";
   img.style.height = "100%";
   img.style.objectFit = "contain";
-  (container as { appendChild(child: unknown): void }).appendChild(img);
+  container.appendChild(img);
   return () => img.remove();
 }
