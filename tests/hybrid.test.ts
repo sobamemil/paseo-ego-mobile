@@ -390,6 +390,44 @@ test("resolveInlineFormSubmit hands back to agent only on completed login and re
   assert.equal(failed.releaseMode, "restore");
   assert.equal(failed.shouldUpdateForm, false);
   assert.equal(failed.nextForm, LOGIN_FORM);
+
+  // dialog_open, page_busy, and requires_live_screen NEVER return completed: true.
+  for (const reason of ["dialog_open", "page_busy", "requires_live_screen"] as const) {
+    const blockedFailure = resolveInlineFormSubmit(LOGIN_FORM, {
+      ok: false,
+      submitted: reason !== "requires_live_screen",
+      completed: false,
+      form: null,
+      url: "https://a.test/login",
+      reason,
+    });
+    assert.equal(blockedFailure.completed, false, `${reason} failure must not complete`);
+    assert.equal(blockedFailure.releaseMode, "restore");
+    assert.equal(blockedFailure.shouldUpdateForm, false);
+    assert.equal(blockedFailure.nextForm, LOGIN_FORM);
+
+    // Defense-in-depth: even if ok/submitted were true with form: null, blocked reasons stay incomplete.
+    const blockedDefense = resolveInlineFormSubmit(LOGIN_FORM, {
+      ok: true,
+      submitted: true,
+      form: null,
+      url: "https://a.test/login",
+      reason,
+    });
+    assert.equal(blockedDefense.completed, false, `${reason} must never complete even when ok is true`);
+    assert.equal(blockedDefense.releaseMode, "restore");
+  }
+
+  // Explicit completed: false from server also blocks premature handoff.
+  const serverIncomplete = resolveInlineFormSubmit(LOGIN_FORM, {
+    ok: true,
+    submitted: true,
+    completed: false,
+    form: null,
+    url: "https://a.test/login",
+  });
+  assert.equal(serverIncomplete.completed, false);
+  assert.equal(serverIncomplete.releaseMode, "restore");
 });
 
 test("requiresLiveScreen keeps interactive CAPTCHA forms on Live Screen while optional OAuth keeps Quick Fill", () => {

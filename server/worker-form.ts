@@ -29,6 +29,20 @@ export const formHelpersSource = String.raw`
   const FORM_SETTLE_POLL_MS = 150;
   const FORM_SETTLE_MAX_MS = 3000;
   const PEEK_CDP_TIMEOUT_MS = 4000;
+  const DIALOG_ENABLE_TIMEOUT_MS = 1500;
+
+  function hasOpenDialog(key) {
+    return openDialogs.has(key) || Boolean(streams.get(key)?.dialog);
+  }
+
+  function normalizeDialogParams(params) {
+    const p = params || {};
+    return {
+      kind: ["confirm", "prompt"].includes(p.type) ? p.type : "alert",
+      message: String(p.message || ""),
+      defaultValue: p.defaultPrompt == null ? null : String(p.defaultPrompt),
+    };
+  }
 
   async function resolveGlobalObjectId(spaceId, session, timeoutMs) {
     const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
@@ -111,7 +125,7 @@ export const formHelpersSource = String.raw`
   }
 
   function isInlineSubmitCompleted(form) {
-    return !form || (!form.isAuthForm && !form.hasOAuthOrCaptcha);
+    return !form || (!form.isAuthForm && !form.hasOAuthOrCaptcha && !form.requiresLiveScreen);
   }
 
   async function restoreWaitingOwnershipUnlocked(spaceId) {
@@ -186,16 +200,24 @@ export const formHelpersSource = String.raw`
     return null;
   }
 
-  async function inspectForm(spaceId, session, timeoutMs, includeCaptchaImage = true) {
-    const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
-      expression: FORM_INSPECT_EXPRESSION,
-      returnByValue: true,
-      silent: true,
-    }, session, timeoutMs).catch(() => null);
+  async function inspectFormDetailed(spaceId, session, timeoutMs, includeCaptchaImage = true) {
+    let evaluation;
+    try {
+      evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
+        expression: FORM_INSPECT_EXPRESSION,
+        returnByValue: true,
+        silent: true,
+      }, session, timeoutMs);
+    } catch {
+      return { ok: false, form: null, reason: "eval_failed" };
+    }
+    if (!evaluation || evaluation.exceptionDetails) {
+      return { ok: false, form: null, reason: "eval_failed" };
+    }
     const payload = evaluation?.result?.value;
     const rawSnapshot = payload && typeof payload === "object" && "snapshot" in payload ? payload.snapshot : payload;
     const normalized = normalizeFormSnapshot(rawSnapshot);
-    if (!normalized) return null;
+    if (!normalized) return { ok: true, form: null };
     const captchaBox = payload && typeof payload === "object" && "captchaBox" in payload
       ? normalizeCaptchaBox(payload.captchaBox)
       : null;
@@ -208,7 +230,12 @@ export const formHelpersSource = String.raw`
         normalized.requiresLiveScreen = true;
       }
     }
-    return normalized;
+    return { ok: true, form: normalized };
+  }
+
+  async function inspectForm(spaceId, session, timeoutMs, includeCaptchaImage = true) {
+    const res = await inspectFormDetailed(spaceId, session, timeoutMs, includeCaptchaImage);
+    return res.ok ? res.form : null;
   }
 
   async function waitForCaptchaReady(spaceId, session, timeoutMs) {
@@ -319,36 +346,90 @@ export const formHelpersSource = String.raw`
     }
   }
 
-  async function settleAfterFormSubmit(spaceId, session, initialUrl, signature) {
+  async function settleAfterFormSubmit(
+    spaceId, targetId, session, initialUrl, signature, isDialogOpened, dialogOpenedPromise,
+  ) {
+    const key = spaceId + ":" + targetId;
     const deadline = Date.now() + FORM_SETTLE_MAX_MS;
     let updatedForm = null;
     let updatedUrl = "";
     for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, FORM_SETTLE_POLL_MS));
-      const pollTimeout = Math.min(PEEK_CDP_TIMEOUT_MS, Math.max(800, deadline - Date.now()));
-      const [form, currentUrl] = await Promise.all([
-        inspectForm(spaceId, session, pollTimeout, false),
-        readPageUrl(spaceId, session, pollTimeout),
+      if (isDialogOpened() || hasOpenDialog(key)) {
+        return { dialogOpened: true, evalFailed: false, updatedForm: null, updatedUrl: updatedUrl || initialUrl };
+      }
+      let tickTimer = null;
+      const tickResult = await Promise.race([
+        new Promise((resolve) => {
+          tickTimer = setTimeout(() => resolve("tick"), FORM_SETTLE_POLL_MS);
+        }),
+        dialogOpenedPromise.then(() => "dialog"),
       ]);
-      updatedForm = form;
+      if (tickTimer) clearTimeout(tickTimer);
+      if (tickResult === "dialog" || isDialogOpened() || hasOpenDialog(key)) {
+        return { dialogOpened: true, evalFailed: false, updatedForm: null, updatedUrl: updatedUrl || initialUrl };
+      }
+      const pollTimeout = Math.min(PEEK_CDP_TIMEOUT_MS, Math.max(800, deadline - Date.now()));
+      const pollRace = await Promise.race([
+        Promise.all([
+          inspectFormDetailed(spaceId, session, pollTimeout, false),
+          readPageUrl(spaceId, session, pollTimeout),
+        ]).then(([formRes, currentUrl]) => ({ kind: "eval", formRes, currentUrl })),
+        dialogOpenedPromise.then(() => ({ kind: "dialog", formRes: null, currentUrl: "" })),
+      ]);
+      if (pollRace.kind === "dialog" || isDialogOpened() || hasOpenDialog(key)) {
+        return { dialogOpened: true, evalFailed: false, updatedForm: null, updatedUrl: updatedUrl || initialUrl };
+      }
+      const { formRes, currentUrl } = pollRace;
+      if (!formRes.ok) {
+        if (currentUrl) updatedUrl = currentUrl;
+        // Never treat a failed/timed-out Runtime.evaluate as formTransitioned.
+        if (Date.now() >= deadline) {
+          return { dialogOpened: false, evalFailed: true, updatedForm: null, updatedUrl: updatedUrl || initialUrl };
+        }
+        continue;
+      }
+      updatedForm = formRes.form;
       updatedUrl = currentUrl;
       const urlChanged = Boolean(updatedUrl && initialUrl && updatedUrl !== initialUrl);
       const formTransitioned = !updatedForm || !updatedForm.isAuthForm || updatedForm.signature !== signature;
       if (urlChanged || formTransitioned || Date.now() >= deadline) {
         if (updatedForm && updatedForm.isAuthForm) {
-          const withImage = await inspectForm(spaceId, session, PEEK_CDP_TIMEOUT_MS, true);
-          if (withImage) updatedForm = withImage;
+          const withImageRes = await inspectFormDetailed(spaceId, session, PEEK_CDP_TIMEOUT_MS, true);
+          if (isDialogOpened() || hasOpenDialog(key)) {
+            return { dialogOpened: true, evalFailed: false, updatedForm: null, updatedUrl: updatedUrl || initialUrl };
+          }
+          if (withImageRes.ok && withImageRes.form) updatedForm = withImageRes.form;
         }
-        return { updatedForm, updatedUrl };
+        return { dialogOpened: false, evalFailed: false, updatedForm, updatedUrl };
       }
     }
   }
 
   async function executeFormSubmitUnlocked(spaceId, targetId, session, signature, values, submit, timeoutMs) {
-    const [currentForm, initialUrl] = await Promise.all([
-      inspectForm(spaceId, session, timeoutMs, false),
+    const key = spaceId + ":" + targetId;
+    if (hasOpenDialog(key)) {
+      return {
+        status: 200,
+        body: { ok: false, submitted: false, form: null, url: "", reason: "dialog_open" },
+      };
+    }
+    const [currentFormRes, initialUrl] = await Promise.all([
+      inspectFormDetailed(spaceId, session, timeoutMs, false),
       readPageUrl(spaceId, session, timeoutMs),
     ]);
+    if (hasOpenDialog(key)) {
+      return {
+        status: 200,
+        body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+      };
+    }
+    if (!currentFormRes.ok) {
+      return {
+        status: 200,
+        body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "page_busy" },
+      };
+    }
+    const currentForm = currentFormRes.form;
     if (!currentForm) {
       return {
         status: 200,
@@ -363,6 +444,18 @@ export const formHelpersSource = String.raw`
       return {
         status: 200,
         body: { ok: false, submitted: false, reason, form: fullForm, url: initialUrl },
+      };
+    }
+    if (currentForm.requiresLiveScreen === true) {
+      return {
+        status: 200,
+        body: {
+          ok: false,
+          submitted: false,
+          form: currentForm,
+          url: initialUrl,
+          reason: "requires_live_screen",
+        },
       };
     }
     if (currentForm.signature !== signature) {
@@ -385,17 +478,101 @@ export const formHelpersSource = String.raw`
 
     let lastFilledId = null;
     let didSubmit = false;
+    let dialogOpened = false;
+    let resolveDialogOpened = null;
+    const dialogOpenedPromise = new Promise((resolve) => {
+      resolveDialogOpened = resolve;
+    });
+    let dialogHandler = null;
+    let globalReleased = false;
+    const releaseGlobal = async () => {
+      if (globalReleased || !globalObjectId) return;
+      globalReleased = true;
+      if (dialogOpened || hasOpenDialog(key)) {
+        // Avoid blocking on Runtime.releaseObject while a JS dialog pauses the renderer.
+        void releaseGlobalObjectId(spaceId, session, globalObjectId);
+      } else {
+        await releaseGlobalObjectId(spaceId, session, globalObjectId);
+      }
+    };
+
     try {
+      if (submit) {
+        if (hasOpenDialog(key)) {
+          return {
+            status: 200,
+            body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+          };
+        }
+        dialogHandler = (msg) => {
+          if (!msg || msg.sessionId !== session) return;
+          if (msg.method === "Page.javascriptDialogOpening") {
+            const dialog = normalizeDialogParams(msg.params);
+            openDialogs.set(key, dialog);
+            const liveStream = streams.get(key);
+            if (liveStream) {
+              liveStream.dialog = dialog;
+              void liveStream.sendState?.();
+            }
+            dialogOpened = true;
+            if (resolveDialogOpened) {
+              const done = resolveDialogOpened;
+              resolveDialogOpened = null;
+              done("dialog_open");
+            }
+          } else if (msg.method === "Page.javascriptDialogClosed") {
+            openDialogs.delete(key);
+            const liveStream = streams.get(key);
+            if (liveStream && liveStream.dialog) {
+              liveStream.dialog = null;
+              void liveStream.sendState?.();
+            }
+          }
+        };
+        eventHandlers.add(dialogHandler);
+        const existingStream = streams.get(key);
+        const streamAlreadyEnabled = Boolean(
+          existingStream && existingStream.sessionId === session && !existingStream.stopping,
+        );
+        if (!streamAlreadyEnabled) {
+          await sendCDP(spaceId, "Page.enable", {}, session, DIALOG_ENABLE_TIMEOUT_MS).catch(() => {});
+        }
+        if (dialogOpened || hasOpenDialog(key)) {
+          return {
+            status: 200,
+            body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+          };
+        }
+      }
+
       if (nonEmptyValues.length > 0) {
-        const fillEval = await callFormFunction(
+        const fillCallPromise = callFormFunction(
           spaceId,
           session,
           globalObjectId,
           FORM_FILL_BATCH_FUNCTION,
           { signature, values: nonEmptyValues, blurAfterFill: submit },
           timeoutMs,
+        ).then(
+          (value) => ({ kind: "eval", value }),
+          (err) => ({ kind: "error", err }),
         );
-        const fillResult = fillEval?.result?.value;
+        const fillRace = submit
+          ? await Promise.race([
+              fillCallPromise,
+              dialogOpenedPromise.then(() => ({ kind: "dialog", value: null })),
+            ])
+          : await fillCallPromise;
+        if (fillRace.kind === "dialog" || dialogOpened || hasOpenDialog(key)) {
+          return {
+            status: 200,
+            body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+          };
+        }
+        if (fillRace.kind === "error") {
+          throw fillRace.err;
+        }
+        const fillResult = fillRace.value?.result?.value;
         if (!fillResult || !fillResult.ok) {
           const [latestForm, latestUrl] = await Promise.all([
             inspectForm(spaceId, session, timeoutMs, true),
@@ -419,6 +596,12 @@ export const formHelpersSource = String.raw`
             { signature, id: fallbackId },
             timeoutMs,
           );
+          if (dialogOpened || hasOpenDialog(key)) {
+            return {
+              status: 200,
+              body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+            };
+          }
           const focusResult = focusEval?.result?.value;
           if (!focusResult || !focusResult.ok) {
             const [latestForm, latestUrl] = await Promise.all([
@@ -437,23 +620,55 @@ export const formHelpersSource = String.raw`
       }
 
       if (submit) {
+        if (dialogOpened || hasOpenDialog(key)) {
+          return {
+            status: 200,
+            body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+          };
+        }
         if (nonEmptyValues.length > 0) {
           // Give reactive frameworks a short tick to flush validation and enable submit controls.
-          await new Promise((resolve) => setTimeout(resolve, FORM_POST_FILL_SETTLE_MS));
+          let postFillTimer = null;
+          await Promise.race([
+            new Promise((resolve) => {
+              postFillTimer = setTimeout(resolve, FORM_POST_FILL_SETTLE_MS);
+            }),
+            dialogOpenedPromise,
+          ]);
+          if (postFillTimer) clearTimeout(postFillTimer);
+          if (dialogOpened || hasOpenDialog(key)) {
+            return {
+              status: 200,
+              body: { ok: false, submitted: false, form: null, url: initialUrl, reason: "dialog_open" },
+            };
+          }
         }
         let submitNavigated = false;
-        const submitEval = await callFormFunction(
+        const submitCallPromise = callFormFunction(
           spaceId,
           session,
           globalObjectId,
           FORM_SUBMIT_FUNCTION,
           { signature, lastFieldId: lastFilledId },
           timeoutMs,
-        ).catch(() => {
+        ).then(
+          (value) => ({ kind: "eval", value }),
+          () => ({ kind: "error", value: null }),
+        );
+        const submitRace = await Promise.race([
+          submitCallPromise,
+          dialogOpenedPromise.then(() => ({ kind: "dialog", value: null })),
+        ]);
+        if (submitRace.kind === "dialog" || dialogOpened || hasOpenDialog(key)) {
+          return {
+            status: 200,
+            body: { ok: false, submitted: true, form: null, url: initialUrl, reason: "dialog_open" },
+          };
+        }
+        if (submitRace.kind === "error") {
           submitNavigated = true;
-          return null;
-        });
-        const submitResult = submitEval?.result?.value;
+        }
+        const submitResult = submitRace.value?.result?.value;
         if (!submitNavigated && submitResult && submitResult.reason === "form_changed") {
           const [latestForm, latestUrl] = await Promise.all([
             inspectForm(spaceId, session, timeoutMs, true),
@@ -471,30 +686,86 @@ export const formHelpersSource = String.raw`
             key: "Enter", code: "Enter", text: "\r",
             windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
           };
-          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyDown", ...enterKey }, session, timeoutMs);
-          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyUp", ...enterKey }, session, timeoutMs);
+          const enterPromise = (async () => {
+            await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyDown", ...enterKey }, session, timeoutMs);
+            await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyUp", ...enterKey }, session, timeoutMs);
+            return { kind: "done" };
+          })().catch((err) => ({ kind: "error", err }));
+          const enterRace = await Promise.race([
+            enterPromise,
+            dialogOpenedPromise.then(() => ({ kind: "dialog" })),
+          ]);
+          if (enterRace.kind === "dialog" || dialogOpened || hasOpenDialog(key)) {
+            return {
+              status: 200,
+              body: { ok: false, submitted: true, form: null, url: initialUrl, reason: "dialog_open" },
+            };
+          }
+          if (enterRace.kind === "error") {
+            throw enterRace.err;
+          }
           didSubmit = true;
         }
       }
-    } finally {
-      await releaseGlobalObjectId(spaceId, session, globalObjectId);
-    }
 
-    const settled = submit
-      ? await settleAfterFormSubmit(spaceId, session, initialUrl, signature)
-      : {
-        updatedForm: await inspectForm(spaceId, session, timeoutMs, true),
-        updatedUrl: await readPageUrl(spaceId, session, timeoutMs),
+      await releaseGlobal();
+
+      let settled;
+      if (submit) {
+        settled = await settleAfterFormSubmit(
+          spaceId, targetId, session, initialUrl, signature, () => dialogOpened, dialogOpenedPromise,
+        );
+      } else {
+        const [formRes, currentUrl] = await Promise.all([
+          inspectFormDetailed(spaceId, session, timeoutMs, true),
+          readPageUrl(spaceId, session, timeoutMs),
+        ]);
+        settled = {
+          dialogOpened: hasOpenDialog(key),
+          evalFailed: !formRes.ok,
+          updatedForm: formRes.ok ? formRes.form : null,
+          updatedUrl: currentUrl,
+        };
+      }
+      if (settled.dialogOpened) {
+        return {
+          status: 200,
+          body: {
+            ok: false,
+            submitted: didSubmit,
+            form: null,
+            url: settled.updatedUrl || initialUrl,
+            reason: "dialog_open",
+          },
+        };
+      }
+      if (settled.evalFailed) {
+        return {
+          status: 200,
+          body: {
+            ok: false,
+            submitted: didSubmit,
+            form: null,
+            url: settled.updatedUrl || initialUrl,
+            reason: "page_busy",
+          },
+        };
+      }
+      const stream = streams.get(key);
+      if (stream) {
+        void stream.sendState();
+        void stream.capture();
+      }
+      return {
+        status: 200,
+        body: { ok: true, submitted: didSubmit, form: settled.updatedForm, url: settled.updatedUrl },
       };
-    const stream = streams.get(spaceId + ":" + targetId);
-    if (stream) {
-      void stream.sendState();
-      void stream.capture();
+    } finally {
+      if (dialogHandler) {
+        eventHandlers.delete(dialogHandler);
+      }
+      await releaseGlobal();
     }
-    return {
-      status: 200,
-      body: { ok: true, submitted: didSubmit, form: settled.updatedForm, url: settled.updatedUrl },
-    };
   }
 `;
 
@@ -514,12 +785,23 @@ export const formRoutes = String.raw`
         }
         const outcome = await withSpace(spaceId, async () => {
           if (hasTargetId) {
-            const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+            const key = spaceId + ":" + targetId;
+            if (streams.get(key)?.dialog) {
+              return { status: 200, body: { form: null, targetId, url: "", title: "" } };
+            }
+            const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId, PEEK_CDP_TIMEOUT_MS);
             if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
             try {
+              if (openDialogs.has(key)) {
+                const alive = await probeJsThreadAlive(spaceId, sessionInfo.sessionId);
+                if (!alive) {
+                  return { status: 200, body: { form: null, targetId, url: "", title: "" } };
+                }
+                openDialogs.delete(key);
+              }
               const [form, meta] = await Promise.all([
-                inspectForm(spaceId, sessionInfo.sessionId),
-                readPageMeta(spaceId, sessionInfo.sessionId),
+                inspectForm(spaceId, sessionInfo.sessionId, PEEK_CDP_TIMEOUT_MS),
+                readPageMeta(spaceId, sessionInfo.sessionId, PEEK_CDP_TIMEOUT_MS),
               ]);
               return { status: 200, body: { form, targetId, url: meta.url, title: meta.title } };
             } finally {
@@ -533,7 +815,7 @@ export const formRoutes = String.raw`
             return { status: 200, body: { form: null, targetId: null } };
           }
           const isWaitingPeek = ownership === "agentDelegatedToUser";
-          const timeoutMs = isWaitingPeek ? PEEK_CDP_TIMEOUT_MS : undefined;
+          const timeoutMs = PEEK_CDP_TIMEOUT_MS;
           let tookOver = false;
           let sessionInfo = null;
           let activeTab = null;
@@ -554,7 +836,14 @@ export const formRoutes = String.raw`
             if (!activeTab) {
               return { status: 200, body: { form: null, targetId: null, url: "", title: "" } };
             }
-            const existingStream = streams.get(spaceId + ":" + activeTab.targetId);
+            const key = spaceId + ":" + activeTab.targetId;
+            const existingStream = streams.get(key);
+            if (existingStream?.dialog) {
+              return {
+                status: 200,
+                body: { form: null, targetId: activeTab.targetId, url: "", title: "" },
+              };
+            }
             if (existingStream && existingStream.sessionId) {
               sessionInfo = { sessionId: existingStream.sessionId, ephemeral: false };
             } else {
@@ -575,6 +864,16 @@ export const formRoutes = String.raw`
                   title: clipCodePoints(activeTab.title || "", 120),
                 },
               };
+            }
+            if (openDialogs.has(key)) {
+              const alive = await probeJsThreadAlive(spaceId, sessionInfo.sessionId);
+              if (!alive) {
+                return {
+                  status: 200,
+                  body: { form: null, targetId: activeTab.targetId, url: "", title: "" },
+                };
+              }
+              openDialogs.delete(key);
             }
             const [form, meta] = await Promise.all([
               inspectForm(spaceId, sessionInfo.sessionId, timeoutMs),
@@ -650,6 +949,8 @@ export const formRoutes = String.raw`
             let tookOver = false;
             let completed = false;
             let sessionInfo = null;
+            let enteredVerifiedTarget = false;
+            const targetKey = spaceId + ":" + targetId;
             peekingSpaces.add(spaceId);
             try {
               const takeResult = await ego.takeOverTaskSpace(spaceId);
@@ -664,10 +965,17 @@ export const formRoutes = String.raw`
               if (!sessionInfo) {
                 return { status: 404, body: { error: "target_not_in_space" } };
               }
+              enterVerifiedTarget(targetKey);
+              enteredVerifiedTarget = true;
               const result = await executeFormSubmitUnlocked(
                 spaceId, targetId, sessionInfo.sessionId, signature, values, submit, PEEK_CDP_TIMEOUT_MS,
               );
-              if (result.status === 200 && result.body.ok) {
+              const blockedReason = result.status === 200 && (
+                result.body.reason === "dialog_open"
+                || result.body.reason === "page_busy"
+                || result.body.reason === "requires_live_screen"
+              );
+              if (result.status === 200 && result.body.ok && !blockedReason) {
                 completed = Boolean(result.body.submitted) && isInlineSubmitCompleted(result.body.form);
                 return { status: 200, body: { ...result.body, completed } };
               }
@@ -682,6 +990,7 @@ export const formRoutes = String.raw`
                 body: { ok: false, submitted: false, completed: false, reason: "form_submit_failed", form: null, url: "" },
               };
             } finally {
+              if (enteredVerifiedTarget) leaveVerifiedTarget(targetKey);
               await detachEphemeralSession(spaceId, sessionInfo);
               if (tookOver && !completed) {
                 await restoreWaitingOwnershipUnlocked(spaceId);
@@ -690,8 +999,10 @@ export const formRoutes = String.raw`
             }
           }
 
-          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+          const targetKey = spaceId + ":" + targetId;
+          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId, PEEK_CDP_TIMEOUT_MS);
           if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+          enterVerifiedTarget(targetKey);
           try {
             return await executeFormSubmitUnlocked(
               spaceId, targetId, sessionInfo.sessionId, signature, values, submit, PEEK_CDP_TIMEOUT_MS,
@@ -703,6 +1014,7 @@ export const formRoutes = String.raw`
               body: { ok: false, submitted: false, reason: "form_submit_failed", form: null, url: "" },
             };
           } finally {
+            leaveVerifiedTarget(targetKey);
             await detachEphemeralSession(spaceId, sessionInfo);
           }
         });

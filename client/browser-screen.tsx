@@ -30,10 +30,10 @@ type PageState = Extract<EgoStreamEvent, { type: "state" }>;
 type Screen = Pick<PluginScreenProps, "theme" | "layout">;
 
 const INPUT_BAR_HEIGHT_PIXELS = 52;
-const COMPACT_STREAM_MAX_WIDTH = 640;
-const COMPACT_STREAM_MAX_HEIGHT = 1100;
-const DESKTOP_STREAM_MAX_WIDTH = 1280;
-const DESKTOP_STREAM_MAX_HEIGHT = 900;
+const COMPACT_STREAM_MAX_WIDTH = 1440;
+const COMPACT_STREAM_MAX_HEIGHT = 2600;
+const DESKTOP_STREAM_MAX_WIDTH = 1920;
+const DESKTOP_STREAM_MAX_HEIGHT = 1440;
 const DIRECT_LIVE_SCREEN_INPUT_KINDS = new Set<EgoInputEvent["kind"]>([
   "tap",
   "doubleTap",
@@ -251,6 +251,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   hybridStateRef.current = hybridState;
   const pageRef = useRef(page);
   pageRef.current = page;
+  const prevDialogRef = useRef(false);
 
   const currentForm = page?.form ?? null;
   const showModeToggle = isQuickFillAvailable(currentForm);
@@ -269,7 +270,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   const viewportEmulation = useViewportEmulation({
     spaceId,
     targetId,
-    controlled: controlled && activeMode === "liveScreen",
+    controlled: controlled && activeMode === "liveScreen" && page !== null && !page.dialog,
     compact: layout.compact,
     keyboardVisible: keyboard.visible,
     emulate,
@@ -350,6 +351,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
       if (next !== targetId) {
         latestTap.current += 1;
         viewportEmulation.resetTargetEmulation();
+        prevDialogRef.current = false;
         lastPageRef.current = { url: "", formSignature: null };
         setFocus(null);
         setFocusResetSeq((value) => value + 1);
@@ -397,9 +399,23 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     });
   }
 
+  const resetTargetEmulation = viewportEmulation.resetTargetEmulation;
   const handlePage = useCallback((state: PageState) => {
     const nextSignature = state.form?.signature ?? null;
-    if (lastPageRef.current.url !== state.url || lastPageRef.current.formSignature !== nextSignature) {
+    const hadDialog = prevDialogRef.current;
+    const hasDialog = Boolean(state.dialog);
+    prevDialogRef.current = hasDialog;
+    const dialogOpened = !hadDialog && hasDialog;
+    const dialogClosed = hadDialog && !hasDialog;
+    if (dialogOpened) {
+      resetTargetEmulation();
+      if (state.dialog?.kind !== "prompt") {
+        Keyboard.dismiss();
+      }
+    } else if (dialogClosed && state.emulation !== "mobile") {
+      resetTargetEmulation();
+    }
+    if (lastPageRef.current.url !== state.url || lastPageRef.current.formSignature !== nextSignature || dialogOpened) {
       lastPageRef.current = { url: state.url, formSignature: nextSignature };
       latestTap.current += 1;
       setFocus(null);
@@ -409,7 +425,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     if (state.tabs.length > 0) { setTabs(state.tabs); }
     setHybridState((previous) => reconcileHybridForm(previous, state.form).state);
     setUpdatedNoticeSignature((previous) => (previous && previous === nextSignature ? previous : null));
-  }, []);
+  }, [resetTargetEmulation]);
 
   function handleModeChange(nextMode: HybridViewMode) {
     Keyboard.dismiss();
@@ -516,7 +532,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
         {activeMode === "liveScreen" && (
           <View style={{ position: "absolute", left: 0, right: 0, bottom: keyboard.inset }}>
             <InputBar key={targetId + ":" + controlled} theme={theme} compact={layout.compact}
-              disabled={busy || !controlled || !targetId} canGoBack={Boolean(page?.canGoBack)}
+              disabled={busy || !controlled || !targetId || Boolean(page?.dialog)} canGoBack={Boolean(page?.canGoBack)}
               canGoForward={Boolean(page?.canGoForward)} currentUrl={page?.url ?? ""}
               emulation={page?.emulation ?? null} focusedInput={focus} focusResetSeq={focusResetSeq}
               onInput={handleInput} onNavigate={go} onGo={(url) => go("goto", url)} onNewTab={newTab}
@@ -542,7 +558,12 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
       </View>
 
       {controlled && page?.dialog && (
-        <DialogOverlay theme={theme} dialog={page.dialog} onInput={handleInput} />
+        <DialogOverlay
+          key={`${page.dialog.kind}:${page.dialog.message}:${page.dialog.defaultValue ?? ""}`}
+          theme={theme}
+          dialog={page.dialog}
+          onInput={handleInput}
+        />
       )}
       <TabsModal visible={showTabs} theme={theme} tabs={tabs} activeTargetId={targetId}
         disabled={busy || !controlled} onClose={() => setShowTabs(false)} onNewTab={newTab}

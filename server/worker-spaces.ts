@@ -144,7 +144,14 @@ export const spaceRoutes = String.raw`
         for (const key of [...streams.keys()]) {
           if (key.indexOf(spaceId + ":") === 0) await stopStream(key);
         }
+        const clearSpaceDialogs = () => {
+          for (const key of [...openDialogs.keys()]) {
+            if (key.startsWith(spaceId + ":")) openDialogs.delete(key);
+          }
+        };
+        clearSpaceDialogs();
         const result = await withSpace(spaceId, async () => {
+          clearSpaceDialogs();
           await clearSpaceEmulationsUnlocked(spaceId);
           originalOwnerships.delete(spaceId);
           return ego.closeTaskSpace(spaceId);
@@ -184,6 +191,7 @@ export const spaceRoutes = String.raw`
               if (key === spaceId + ":" + targetId) await stopStream(key);
             }
             activeEmulations.delete(spaceId + ":" + targetId);
+            openDialogs.delete(spaceId + ":" + targetId);
           }
           return normalizeTabs(await ego.listTabs());
         });

@@ -269,6 +269,14 @@ export function QuickFillCard({
         setFeedback({ kind: "updated", message: t("formUpdated") });
         return;
       }
+      if (result.reason === "dialog_open") {
+        setFeedback({ kind: "failed", message: t("quickFillDialogOpened") });
+        return;
+      }
+      if (result.reason === "requires_live_screen") {
+        setFeedback({ kind: "failed", message: t("switchForOAuthOrCaptcha") });
+        return;
+      }
       setFeedback({ kind: "failed", message: t("quickFillFailed") });
       return;
     }

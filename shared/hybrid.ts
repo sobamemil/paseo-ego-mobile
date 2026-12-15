@@ -265,8 +265,11 @@ export function resolveInlineFormSubmit(
   result: FormSubmitOutcome,
 ): InlineSubmitResolution {
   const leftAuthWithoutChallenge = !result.form
-    || (!result.form.isAuthForm && !result.form.hasOAuthOrCaptcha);
-  if (result.ok && leftAuthWithoutChallenge && result.completed !== false) {
+    || (!result.form.isAuthForm && !result.form.hasOAuthOrCaptcha && !result.form.requiresLiveScreen);
+  const blockedByReason = result.reason === "dialog_open"
+    || result.reason === "page_busy"
+    || result.reason === "requires_live_screen";
+  if (result.ok && result.submitted && leftAuthWithoutChallenge && result.completed !== false && !blockedByReason) {
     return {
       completed: true,
       releaseMode: "hand_to_agent",

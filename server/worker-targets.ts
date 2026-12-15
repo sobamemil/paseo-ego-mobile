@@ -18,33 +18,97 @@ export const targetRoutes = String.raw`
           sendJson(res, 400, { error: "invalid targetId" });
           return;
         }
-        // A click blocked by a synchronous dialog may still hold the space mutex.
-        // The live session already identifies the tab, so dismissal can unblock it.
-        const stream = streams.get(spaceId + ":" + targetId);
-        if (methodName === "Page.handleJavaScriptDialog" && stream?.dialog && stream.sessionId) {
-          const result = await sendCDP(spaceId, methodName, body.params || {}, stream.sessionId);
-          sendJson(res, 200, { result: result ?? null });
-          return;
+        const isNoDialogError = (err) => /no dialog is showing/i.test(String((err && err.message) || err || ""));
+        // A click or emulation blocked by a synchronous dialog may still hold
+        // the space mutex. Bypass withSpace only when (spaceId, targetId) ownership is already proven.
+        if (methodName === "Page.handleJavaScriptDialog" && targetId !== null) {
+          const key = spaceId + ":" + targetId;
+          const stream = streams.get(key);
+          const ownershipProven = Boolean(stream?.sessionId)
+            || openDialogs.has(key)
+            || (inFlightVerifiedTargets.get(key) || 0) > 0;
+          if (ownershipProven) {
+            let ephemeralSessionId = null;
+            try {
+              let sessionId = stream?.sessionId || null;
+              if (!sessionId) {
+                const attached = await sendCDP(spaceId, "Target.attachToTarget", {
+                  targetId, flatten: true,
+                }, undefined, DIALOG_PROBE_TIMEOUT_MS);
+                sessionId = attached && attached.sessionId ? String(attached.sessionId) : null;
+                ephemeralSessionId = sessionId;
+              }
+              if (!sessionId) {
+                sendJson(res, 404, { error: "target_not_in_space" });
+                return;
+              }
+              const result = await sendCDP(
+                spaceId, methodName, body.params || {}, sessionId, DIALOG_PROBE_TIMEOUT_MS,
+              );
+              openDialogs.delete(key);
+              void (streams.get(key) || stream)?.onDialogDismissed?.();
+              sendJson(res, 200, { result: result ?? null });
+              return;
+            } catch (err) {
+              if (isNoDialogError(err)) {
+                openDialogs.delete(key);
+                void (streams.get(key) || stream)?.onDialogDismissed?.({ noDialog: true });
+                sendJson(res, 200, { result: null });
+                return;
+              }
+              throw err;
+            } finally {
+              if (ephemeralSessionId) {
+                await sendCDP(
+                  spaceId, "Target.detachFromTarget", { sessionId: ephemeralSessionId },
+                  undefined, DIALOG_PROBE_TIMEOUT_MS,
+                ).catch(() => {});
+              }
+            }
+          }
         }
         const outcome = await withSpace(spaceId, async () => {
           let sessionId = body.sessionId;
           let sessionInfo = null;
+          let verifiedKey = null;
           if (targetId !== null) {
             sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
             if (!sessionInfo) {
               return { status: 404, body: { error: "target_not_in_space" } };
             }
             sessionId = sessionInfo.sessionId;
+            verifiedKey = spaceId + ":" + targetId;
+            enterVerifiedTarget(verifiedKey);
           } else {
             await ego.useTaskSpace(spaceId);
           }
           try {
-            const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId);
-            if (methodName === "Input.insertText" && stream) {
-              stream.nudgeCapture?.();
+            const cdpTimeout = methodName === "Page.handleJavaScriptDialog" ? DIALOG_PROBE_TIMEOUT_MS : undefined;
+            const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId, cdpTimeout);
+            const liveStream = targetId !== null ? streams.get(spaceId + ":" + targetId) : null;
+            if (methodName === "Page.handleJavaScriptDialog" && targetId !== null) {
+              openDialogs.delete(spaceId + ":" + targetId);
+              void liveStream?.onDialogDismissed?.();
+            }
+            if (liveStream && typeof liveStream.nudgeCapture === "function") {
+              const shouldNudge = methodName === "Input.insertText"
+                || (methodName === "Input.dispatchKeyEvent" && body.params && body.params.type === "keyUp")
+                || (methodName === "Input.dispatchMouseEvent" && body.params && body.params.type === "mouseReleased");
+              if (shouldNudge) {
+                liveStream.nudgeCapture();
+              }
             }
             return { status: 200, body: { result: result === undefined ? null : result } };
+          } catch (err) {
+            if (methodName === "Page.handleJavaScriptDialog" && targetId !== null && isNoDialogError(err)) {
+              const key = spaceId + ":" + targetId;
+              openDialogs.delete(key);
+              void streams.get(key)?.onDialogDismissed?.({ noDialog: true });
+              return { status: 200, body: { result: null } };
+            }
+            throw err;
           } finally {
+            if (verifiedKey) leaveVerifiedTarget(verifiedKey);
             await detachEphemeralSession(spaceId, sessionInfo);
           }
         });
@@ -73,15 +137,31 @@ export const targetRoutes = String.raw`
         const mobileHeight = Number.isFinite(rawHeight) && rawHeight > 0
           ? Math.min(2400, Math.max(320, Math.round(rawHeight))) : 660;
         const key = spaceId + ":" + targetId;
+        if (preset === "mobile" && (openDialogs.has(key) || streams.get(key)?.dialog)) {
+          sendJson(res, 200, { ok: true, preset });
+          return;
+        }
         const outcome = await withSpace(spaceId, async () => {
           if (preset === "mobile") {
+            if (openDialogs.has(key) || streams.get(key)?.dialog) {
+              return { status: 200, body: { ok: true, preset } };
+            }
             const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
             if (!sessionInfo) {
               return { status: 404, body: { error: "target_not_in_space" } };
             }
-            await sendCDP(spaceId, "Emulation.setDeviceMetricsOverride", {
-              width: mobileWidth, height: mobileHeight, deviceScaleFactor: 1.5, mobile: true,
-            }, sessionInfo.sessionId);
+            const mobileDpr = (mobileWidth > 600 || mobileWidth * mobileHeight > 500000) ? 2 : 3;
+            enterVerifiedTarget(key);
+            try {
+              await sendCDP(spaceId, "Emulation.setDeviceMetricsOverride", {
+                width: mobileWidth, height: mobileHeight, deviceScaleFactor: mobileDpr, mobile: true,
+              }, sessionInfo.sessionId, EMULATION_TIMEOUT_MS);
+            } catch (err) {
+              await detachEphemeralSession(spaceId, sessionInfo);
+              throw err;
+            } finally {
+              leaveVerifiedTarget(key);
+            }
             const prevEmu = activeEmulations.get(key);
             if (prevEmu && prevEmu.ephemeral && prevEmu.sessionId && prevEmu.sessionId !== sessionInfo.sessionId) {
               await sendCDP(spaceId, "Target.detachFromTarget", { sessionId: prevEmu.sessionId }).catch(() => {});
@@ -92,8 +172,9 @@ export const targetRoutes = String.raw`
             const stream = streams.get(key);
             if (stream) {
               stream.emulation = "mobile";
-              stream.lastWidth = mobileWidth;
-              stream.lastHeight = mobileHeight;
+              // Invalidate cached viewport so capture() re-reads cssVisualViewport
+              // and discards any stale in-flight screenshot from the previous mode.
+              stream.resetViewport?.();
               stream.clearDedup?.();
               stream.sendState();
               stream.capture();
@@ -110,22 +191,24 @@ export const targetRoutes = String.raw`
           if (!sessionInfo) {
             return { status: 404, body: { error: "target_not_in_space" } };
           }
+          enterVerifiedTarget(key);
           try {
-            await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionInfo.sessionId)
-              .catch(() => {});
+            await sendCDP(
+              spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionInfo.sessionId, EMULATION_TIMEOUT_MS,
+            ).catch(() => {});
             activeEmulations.delete(key);
             const stream = streams.get(key);
             if (stream) {
               stream.emulation = "desktop";
-              // Reset so the next capture re-reads real CSS viewport dimensions.
-              stream.lastWidth = 0;
-              stream.lastHeight = 0;
+              // Invalidate cached viewport so the next capture re-reads real CSS dimensions.
+              stream.resetViewport?.();
               stream.clearDedup?.();
               stream.sendState();
               stream.capture();
             }
             return { status: 200, body: { ok: true, preset } };
           } finally {
+            leaveVerifiedTarget(key);
             await detachEphemeralSession(spaceId, sessionInfo);
           }
         });

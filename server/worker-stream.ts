@@ -43,7 +43,7 @@ export const streamSource = String.raw`
         await sendCDP(spaceId, "Page.stopScreencast", {}, sessionId).catch(() => {});
         const emu = activeEmulations.get(key);
         if (emu && emu.sessionId === sessionId) {
-          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId).catch(() => {});
+          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId, EMULATION_TIMEOUT_MS).catch(() => {});
           activeEmulations.delete(key);
         }
         await sendCDP(spaceId, "Target.detachFromTarget", { sessionId }).catch(() => {});
@@ -68,11 +68,14 @@ export const streamSource = String.raw`
       attachAt: 0, lastFrameAt: 0,
       handler: null, settleTimer: null, nudgeTimer: null, stateSettleTimer: null,
       attaching: true, stopping: false,
-      lastWidth: 0, lastHeight: 0,
+      lastWidth: 0, lastHeight: 0, viewportEpoch: 0,
       lastFrameData: "",
       emulation: (activeEmulations.get(key) && activeEmulations.get(key).preset) || null,
+      dialog: openDialogs.get(key) || null,
+      pageEnabled: false,
+      onDialogDismissed: null,
       initialCaptured: false, settledSeq: 0, captureInFlight: false, capturePending: false,
-      sendState: null, capture: null, nudgeCapture: null, clearDedup: null,
+      sendState: null, capture: null, nudgeCapture: null, clearDedup: null, resetViewport: null,
     };
     streams.set(key, stream);
 
@@ -154,21 +157,31 @@ export const streamSource = String.raw`
       });
       return true;
     };
-    const ensureViewportSize = async () => {
-      if (stream.lastWidth > 0 && stream.lastHeight > 0) return;
+    const resetViewport = () => {
+      stream.viewportEpoch += 1;
+      stream.lastWidth = 0;
+      stream.lastHeight = 0;
+    };
+    const isValidDim = (value) => Number.isFinite(value) && value > 0 && value <= 32768;
+    const ensureViewportSize = async (epoch) => {
+      if (isValidDim(stream.lastWidth) && isValidDim(stream.lastHeight)) return;
       try {
         const metrics = await sendCDP(spaceId, "Page.getLayoutMetrics", {}, stream.sessionId);
-        const viewport = (metrics && (metrics.cssLayoutViewport || metrics.layoutViewport)) || null;
+        if (stream.stopping || stream.viewportEpoch !== epoch) return;
+        // cssVisualViewport reports the true CSS coordinate space expected by
+        // Input.dispatchMouseEvent even when mobile emulation scales down a
+        // wide desktop page (pageScaleFactor < 1).
+        const viewport = (metrics && (metrics.cssVisualViewport || metrics.cssLayoutViewport || metrics.layoutViewport)) || null;
         if (viewport) {
-          const w = Number(viewport.clientWidth) || 0;
-          const h = Number(viewport.clientHeight) || 0;
-          if (w > 0) stream.lastWidth = w;
-          if (h > 0) stream.lastHeight = h;
+          const w = Number(viewport.clientWidth);
+          const h = Number(viewport.clientHeight);
+          if (isValidDim(w)) stream.lastWidth = w;
+          if (isValidDim(h)) stream.lastHeight = h;
         }
       } catch {}
     };
     const capture = async () => {
-      if (stream.stopping) return;
+      if (stream.stopping || stream.dialog) return;
       clearNudgeTimer();
       if (stream.captureInFlight) {
         stream.capturePending = true;
@@ -177,13 +190,25 @@ export const streamSource = String.raw`
       stream.captureInFlight = true;
       stream.capturePending = false;
       try {
-        await ensureViewportSize();
+        const epoch = stream.viewportEpoch;
+        await ensureViewportSize(epoch);
+        if (stream.stopping || stream.dialog) return;
+        if (stream.viewportEpoch !== epoch) {
+          stream.capturePending = true;
+          return;
+        }
         const captureWidth = stream.lastWidth;
         const captureHeight = stream.lastHeight;
+        const settleQuality = Math.min(94, quality + 20);
         const result = await sendCDP(spaceId, "Page.captureScreenshot", {
-          format, quality, fromSurface: true,
+          format, quality: settleQuality, fromSurface: true,
         }, stream.sessionId);
-        if (!stream.stopping && result && typeof result.data === "string") {
+        if (stream.stopping) return;
+        if (stream.viewportEpoch !== epoch) {
+          stream.capturePending = true;
+          return;
+        }
+        if (result && typeof result.data === "string") {
           clearFrameDedup();
           pushFrame(result.data, format === "jpeg" ? "image/jpeg" : "image/webp",
             captureWidth, captureHeight);
@@ -192,7 +217,7 @@ export const streamSource = String.raw`
       } catch {
       } finally {
         stream.captureInFlight = false;
-        if (stream.capturePending && !stream.stopping) {
+        if (stream.capturePending && !stream.stopping && !stream.dialog) {
           stream.capturePending = false;
           void capture();
         }
@@ -233,8 +258,28 @@ export const streamSource = String.raw`
     });
     const sendState = async () => {
       if (stream.stopping) return;
-      if (stream.dialog) return publishState();
       const seq = ++stateSeq;
+      if (stream.dialog) {
+        if (!page.url && stream.sessionId) {
+          const history = await sendCDP(
+            spaceId, "Page.getNavigationHistory", {}, stream.sessionId, DIALOG_PROBE_TIMEOUT_MS,
+          ).catch(() => null);
+          if (stream.stopping || seq !== stateSeq || !stream.dialog) return;
+          const entries = Array.isArray(history?.entries) ? history.entries : [];
+          const idx = typeof history?.currentIndex === "number" ? history.currentIndex : -1;
+          const current = idx >= 0 && idx < entries.length ? entries[idx] : null;
+          if (current) {
+            page = {
+              ...page,
+              url: String(current.url || page.url || ""),
+              title: String(current.title || page.title || ""),
+              canGoBack: idx > 0,
+              canGoForward: idx < entries.length - 1,
+            };
+          }
+        }
+        return publishState();
+      }
       try {
         const [evaluation, history, form] = await Promise.all([
           sendCDP(spaceId, "Runtime.evaluate", {
@@ -255,6 +300,35 @@ export const streamSource = String.raw`
         publishState();
       } catch { /* The target can navigate during evaluation. */ }
     };
+    let synthesizedDialog = false;
+    const onDialogDismissed = async (opts) => {
+      const noDialog = Boolean(opts && opts.noDialog);
+      const hadDialog = Boolean(stream.dialog || openDialogs.has(key));
+      synthesizedDialog = false;
+      stream.dialog = null;
+      openDialogs.delete(key);
+      if (!stream.stopping && stream.sessionId && !stream.pageEnabled) {
+        sendCDP(spaceId, "Page.enable", {}, stream.sessionId, PAGE_ENABLE_TIMEOUT_MS)
+          .then(() => { stream.pageEnabled = true; })
+          .catch((err) => {
+            if (noDialog || stream.stopping || stream.pageEnabled) return;
+            if (/CDP timeout/i.test(String((err && err.message) || err || ""))) {
+              stream.dialog = stream.dialog || openDialogs.get(key) || {
+                kind: "alert",
+                message: "",
+                defaultValue: null,
+              };
+              openDialogs.set(key, stream.dialog);
+              void sendState();
+            }
+          });
+      }
+      if (hadDialog && !stream.stopping) {
+        publishState();
+      }
+      void sendState();
+      void capture();
+    };
     const scheduleDelayedState = () => {
       if (stream.stopping) return;
       if (stream.stateSettleTimer) clearTimeout(stream.stateSettleTimer);
@@ -268,6 +342,8 @@ export const streamSource = String.raw`
     stream.capture = capture;
     stream.nudgeCapture = nudgeCapture;
     stream.clearDedup = clearFrameDedup;
+    stream.resetViewport = resetViewport;
+    stream.onDialogDismissed = onDialogDismissed;
 
     stream.handler = (msg) => {
       if (stream.stopping || !msg || msg.sessionId !== stream.sessionId) return;
@@ -278,9 +354,16 @@ export const streamSource = String.raw`
           sessionId: params.sessionId,
         }, stream.sessionId).catch(() => {});
         const metadata = params.metadata || {};
+        const rawScale = Number(metadata.pageScaleFactor);
+        const pageScale = Number.isFinite(rawScale) && rawScale >= 0.05 && rawScale <= 10 ? rawScale : 1;
+        const rawWidth = Number(metadata.deviceWidth);
+        const rawHeight = Number(metadata.deviceHeight);
+        const scaledWidth = isValidDim(rawWidth) ? rawWidth / pageScale : 0;
+        const scaledHeight = isValidDim(rawHeight) ? rawHeight / pageScale : 0;
         const pushed = pushFrame(String(params.data || ""),
           String(metadata.mimeType || (format === "jpeg" ? "image/jpeg" : "image/webp")),
-          Number(metadata.deviceWidth) || 0, Number(metadata.deviceHeight) || 0);
+          isValidDim(scaledWidth) ? scaledWidth : 0,
+          isValidDim(scaledHeight) ? scaledHeight : 0);
         if (pushed) {
           clearNudgeTimer();
           scheduleSettle(activeSettleMs);
@@ -292,15 +375,25 @@ export const streamSource = String.raw`
           message: String(params.message || ""),
           defaultValue: params.defaultPrompt == null ? null : String(params.defaultPrompt),
         };
+        openDialogs.set(key, stream.dialog);
         void sendState();
       } else if (msg.method === "Page.javascriptDialogClosed") {
+        synthesizedDialog = false;
         stream.dialog = null;
+        openDialogs.delete(key);
+        publishState();
         void sendState();
+        void capture();
       } else if (msg.method === "Page.frameNavigated") {
         // Ignore subframe navigations (ads, OAuth iframes, CAPTCHA frames).
         if (msg.params && msg.params.frame && msg.params.frame.parentId) return;
+        // Top-level navigation can change pageScaleFactor (responsive vs desktop).
+        resetViewport();
         void sendState();
       } else if (msg.method === "Page.loadEventFired" || msg.method === "Page.navigatedWithinDocument") {
+        if (msg.method === "Page.loadEventFired") {
+          resetViewport();
+        }
         void sendState();
         scheduleDelayedState();
       }
@@ -311,6 +404,10 @@ export const streamSource = String.raw`
     // session, the event handler, or the settle timers.
     const cancelled = () => stream.stopping || streams.get(key) !== stream;
     const abandon = async (screencast) => {
+      if (synthesizedDialog) {
+        openDialogs.delete(key);
+        synthesizedDialog = false;
+      }
       stream.attaching = false;
       stream.stopping = true;
       if (streams.get(key) === stream) streams.delete(key);
@@ -330,7 +427,7 @@ export const streamSource = String.raw`
       if (sessionId) {
         const emu = activeEmulations.get(key);
         if (emu && emu.sessionId === sessionId) {
-          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId).catch(() => {});
+          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId, EMULATION_TIMEOUT_MS).catch(() => {});
           activeEmulations.delete(key);
         }
         await sendCDP(spaceId, "Target.detachFromTarget",
@@ -358,7 +455,35 @@ export const streamSource = String.raw`
       });
       stream.sessionId = attached && attached.sessionId;
       if (cancelled()) return await abandon(false);
-      await sendCDP(spaceId, "Page.enable", {}, stream.sessionId);
+      try {
+        await sendCDP(spaceId, "Page.enable", {}, stream.sessionId, PAGE_ENABLE_TIMEOUT_MS);
+        stream.pageEnabled = true;
+        if (stream.dialog) {
+          const alive = await probeJsThreadAlive(spaceId, stream.sessionId);
+          if (cancelled()) return await abandon(false);
+          if (alive) {
+            stream.dialog = null;
+            openDialogs.delete(key);
+          }
+        }
+      } catch (enableErr) {
+        if (cancelled()) return await abandon(false);
+        if (!/CDP timeout/i.test(String((enableErr && enableErr.message) || enableErr || ""))) {
+          throw enableErr;
+        }
+        // Pre-existing JS dialogs block Page.enable until dismissal, while
+        // startScreencast, getNavigationHistory, and handleJavaScriptDialog still succeed.
+        stream.pageEnabled = false;
+        if (!stream.dialog && !openDialogs.get(key)) {
+          synthesizedDialog = true;
+        }
+        stream.dialog = stream.dialog || openDialogs.get(key) || {
+          kind: "alert",
+          message: "",
+          defaultValue: null,
+        };
+        openDialogs.set(key, stream.dialog);
+      }
       stream.attachAt = Date.now();
       if (cancelled()) return await abandon(false);
       await sendCDP(spaceId, "Page.startScreencast", {
@@ -374,6 +499,9 @@ export const streamSource = String.raw`
       // absent, and only re-arms when new screencast frames arrive (0% idle CPU).
       scheduleSettle(SETTLE_FIRST_MS);
     } catch (err) {
+      if (synthesizedDialog) {
+        openDialogs.delete(key);
+      }
       stream.attaching = false;
       send({ type: "error", code: "attach", message: String((err && err.message) || err) });
       await stopStream(key, stream);

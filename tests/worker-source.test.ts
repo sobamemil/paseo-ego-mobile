@@ -10,7 +10,7 @@ import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "../server/worker-sourc
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.equal(WORKER_SCRIPT_VERSION, 7);
+  assert.equal(WORKER_SCRIPT_VERSION, 9);
   assert.ok(script.length > 1000);
   // Stream settle uses event-driven one-shot setTimeout, never permanent setInterval polling.
   assert.equal(/settleTimer\s*=\s*setInterval/.test(script), false);
@@ -143,13 +143,13 @@ test("/emulation syncs stream state and clears the whole space without targetId"
     const sse = worker.openSse("spaceId=1&targetId=t1", events);
     await waitFor(() => events.some((event) => event.type === "frame"), 5000, "first settle frame");
 
-    // Mobile preset updates the live stream's emulation and viewport size at 1.5x DPR.
+    // Mobile preset updates the live stream's emulation and viewport size at 3x Retina DPR.
     const mobile = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile");
     assert.equal(mobile.status, 200);
     assert.deepEqual(mobile.body, { ok: true, preset: "mobile" });
     await waitFor(() => worker.count("Emulation.setDeviceMetricsOverride") === 1, 5000, "mobile override");
     const overrideCall = worker.calls().find((call) => call.method === "Emulation.setDeviceMetricsOverride");
-    assert.equal(overrideCall?.params?.deviceScaleFactor, 1.5);
+    assert.equal(overrideCall?.params?.deviceScaleFactor, 3);
     assert.equal(overrideCall?.params?.mobile, true);
     await waitFor(
       () => events.some((event) => event.type === "state" && event.emulation === "mobile"),
@@ -1807,4 +1807,645 @@ test("security guards reject cross-origin/unsafe anchors, trap refresh controls,
   assert.equal(posOffForm.captchaImage ?? null, null);
   assert.equal(posOffForm.hasOAuthOrCaptcha, true);
   assert.equal(posOffForm.requiresLiveScreen, true);
+});
+
+test("screencast divides deviceWidth/Height by pageScaleFactor, settle uses crisp quality, and tap nudges + inspects iframe editors", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1&quality=68", events);
+  t.after(() => sse.close());
+  await waitFor(() => events.some((event) => event.type === "frame"), 5000, "initial settle");
+
+  // Settle capture boosts JPEG quality above streaming motion frames for crisp text.
+  const firstShot = worker.calls().find((call) => call.method === "Page.captureScreenshot");
+  assert.equal(firstShot?.params?.quality, 88);
+
+  // Desktop 1160px page shrunk into 393x700 mobile viewport (pageScaleFactor ~ 0.3388)
+  // must report true CSS viewport dimensions (~1160x2066) so taps map accurately.
+  worker.emitFrame("SCALED1", {
+    mimeType: "image/jpeg",
+    deviceWidth: 393,
+    deviceHeight: 700,
+    pageScaleFactor: 393 / 1160,
+  });
+  await waitFor(() => events.some((event) => event.dataBase64 === "SCALED1"), 5000, "scaled frame");
+  const scaled = events.find((event) => event.dataBase64 === "SCALED1")!;
+  assert.ok(Math.abs((scaled.width ?? 0) - 1160) < 0.5);
+  assert.ok(Math.abs((scaled.height ?? 0) - (700 * 1160) / 393) < 0.5);
+
+  // Tapping a same-origin contenteditable WYSIWYG editor iframe detects editable=true and nudges capture.
+  await waitFor(() => worker.count("Page.captureScreenshot") >= 2, 5000, "post-scaled settle");
+  const shotsBeforeTap = worker.count("Page.captureScreenshot");
+  const tapResp = await worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 8, y: 120, clickCount: 1,
+  });
+  assert.deepEqual(tapResp, {
+    status: 200,
+    body: { ok: true, focusedInput: { editable: true, inputType: "text", placeholder: null } },
+  });
+  await waitFor(() => worker.count("Page.captureScreenshot") > shotsBeforeTap, 5000, "tap nudge capture");
+});
+
+test("post composers are not misclassified as auth forms and hidden decoy passwords/rich labels are handled cleanly", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. Forum post composer with nickname, delete password, CAPTCHA, subject, and editor iframe is NOT an auth form.
+  await worker.setPage("dcinside-post-composer");
+  const composerResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(composerResp.status, 200);
+  const composerForm = (composerResp.body as {
+    form: { isAuthForm: boolean; hasOAuthOrCaptcha: boolean; requiresLiveScreen?: boolean; captchaImage?: unknown } | null;
+  }).form;
+  assert.ok(composerForm);
+  assert.equal(composerForm.isAuthForm, false, "post composer with editor iframe + subject must not activate QuickFill");
+  assert.equal(composerForm.hasOAuthOrCaptcha, false, "post composer CAPTCHA must not block inline login completion");
+  assert.equal(composerForm.requiresLiveScreen, undefined);
+  assert.equal(composerForm.captchaImage ?? null, null);
+
+  // 2. Login form filters out wrapper/clip-path/1x1/opacity-0/offscreen password decoys, ignores alerts/email chips,
+  //    preserves readable long attribute names, and uses sibling/<dt>/title/localized labels.
+  await worker.setPage("decoy-passwords-and-rich-labels");
+  const richResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(richResp.status, 200);
+  const richForm = (richResp.body as {
+    form: {
+      isAuthForm: boolean;
+      fields: Array<{ kind: string; label: string; fallbackKind?: string }>;
+    } | null;
+  }).form;
+  assert.ok(richForm);
+  assert.equal(richForm.isAuthForm, true);
+  assert.equal(richForm.fields.length, 5, "all six decoy password traps must be excluded");
+  assert.equal(richForm.fields[0].label, "회사명");
+  assert.equal(richForm.fields[1].label, "부서 코드");
+  assert.equal(richForm.fields[2].label, "사번");
+  assert.equal(richForm.fields[3].label, "organizationName", "alert banner ignored and pure-letter attribute name preserved");
+  assert.equal(richForm.fields[4].kind, "password");
+  assert.equal(richForm.fields[4].label, "", "email chip ignored and generic raw name='password' yields to localized fallbackKind");
+  assert.equal(richForm.fields[4].fallbackKind, "password");
+
+  // 3. Real MFA form with a large non-editor iframe (Duo) and interactive opacity-0 OTP overlay stays isAuthForm=true.
+  await worker.setPage("login-with-duo-iframe-and-opacity-otp");
+  const mfaResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(mfaResp.status, 200);
+  const mfaForm = (mfaResp.body as {
+    form: { isAuthForm: boolean; fields: Array<{ kind: string }> } | null;
+  }).form;
+  assert.ok(mfaForm);
+  assert.equal(mfaForm.isAuthForm, true, "non-editor MFA iframe must not suppress auth classification");
+  assert.equal(mfaForm.fields.length, 1);
+  assert.equal(mfaForm.fields[0].kind, "otp");
+});
+
+test("stale Page.getLayoutMetrics across viewportEpoch never poisons dimensions or captures a stale screenshot", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.hold("Page.getLayoutMetrics");
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+
+  await waitFor(() => worker.count("Page.getLayoutMetrics") === 1, 5000, "initial layout metrics call");
+  assert.equal(worker.count("Page.captureScreenshot"), 0);
+
+  // Switching to mobile emulation bumps viewportEpoch while the desktop getLayoutMetrics is still in flight.
+  const emuResp = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile&width=390&height=660");
+  assert.equal(emuResp.status, 200);
+
+  // Release the held desktop metrics; stale metrics must be discarded and re-queried for the mobile epoch.
+  await worker.release("Page.getLayoutMetrics");
+  await waitFor(() => events.some((event) => event.type === "frame"), 5000, "fresh mobile frame");
+  await sleep(80);
+
+  const frames = events.filter((event) => event.type === "frame");
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].width, 390);
+  assert.equal(frames[0].height, 660);
+  assert.equal(worker.count("Page.getLayoutMetrics"), 2);
+  assert.equal(worker.count("Page.captureScreenshot"), 1);
+});
+
+test("sr-only labels, axis-matched overflow, sibling filters, framework names, and se2 boundary work cleanly", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. overflow-x: clip with height 0 keeps visible children; .sr-only label registers while display:none does not;
+  //    인증번호 / 비밀번호 확인 sibling labels are kept; err_msg and standalone 로그인 are skipped;
+  //    use2/phase2/base2 iframe does NOT suppress auth; framework syntax names fall back cleanly.
+  await worker.setPage("sr-only-labels-and-overflow-axis");
+  const resp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(resp.status, 200);
+  const form = (resp.body as {
+    form: {
+      isAuthForm: boolean;
+      fields: Array<{ kind: string; label: string; fallbackKind?: string }>;
+    } | null;
+  }).form;
+  assert.ok(form, "overflow-x: clip with height 0 must not skip visible child form");
+  assert.equal(form.isAuthForm, true, "use2/phase2/base2 iframe must not trigger se2 editor composer hint");
+  assert.equal(form.fields.length, 6);
+  assert.equal(form.fields[0].label, "아이디", ".sr-only / .blind label[for] must still label its input");
+  assert.equal(form.fields[1].kind, "password");
+  assert.equal(form.fields[1].label, "", "display:none label and user[password] must fall back to fallbackKind");
+  assert.equal(form.fields[1].fallbackKind, "password");
+  assert.equal(form.fields[2].kind, "username");
+  assert.equal(form.fields[2].label, "", "err_msg sibling skipped and spaced user_id yields to fallbackKind");
+  assert.equal(form.fields[2].fallbackKind, "username");
+  assert.equal(form.fields[3].label, "인증번호", "valid sibling label 인증번호 must not be filtered as submit caption");
+  assert.equal(form.fields[4].label, "비밀번호 확인", "valid sibling label 비밀번호 확인 must not be filtered as submit caption");
+  assert.equal(form.fields[5].label, "companyCode", "standalone 로그인 skipped, user[company] skipped, falls through to clean id");
+
+  // 2. Framework wire names (JSF colon, dot path, ASP.NET $) fall back to fallbackKind without leaking syntax.
+  await worker.setPage("framework-wire-names-login");
+  const fwResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(fwResp.status, 200);
+  const fwForm = (fwResp.body as {
+    form: {
+      isAuthForm: boolean;
+      fields: Array<{ kind: string; label: string; fallbackKind?: string }>;
+    } | null;
+  }).form;
+  assert.ok(fwForm);
+  assert.equal(fwForm.isAuthForm, true);
+  assert.deepEqual(
+    fwForm.fields.map((f) => ({ kind: f.kind, label: f.label, fallbackKind: f.fallbackKind })),
+    [
+      { kind: "email", label: "", fallbackKind: "email" },
+      { kind: "password", label: "", fallbackKind: "password" },
+      { kind: "password", label: "", fallbackKind: "password" },
+      { kind: "password", label: "", fallbackKind: "password" },
+    ],
+  );
+
+  // 3. Genuine /se2/ editor iframe still classifies a post form as a non-auth composer.
+  await worker.setPage("se2-editor-composer");
+  const se2Resp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(se2Resp.status, 200);
+  const se2Form = (se2Resp.body as { form: { isAuthForm: boolean } | null }).form;
+  assert.ok(se2Form);
+  assert.equal(se2Form.isAuthForm, false);
+});
+
+test("header mini-login alongside DCInside Summernote composer is suppressed and closed-shadow Turnstile blocks submit", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Bug 1: Page with BOTH a header/gnb mini-login <form> AND a DCInside-style write <form>
+  // (#gall_nick_name, #password, #code, #subject, .note-editable Summernote div).
+  await worker.setPage("header-mini-login-and-dcinside-composer");
+  const composerResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(composerResp.status, 200);
+  const composerForm = (composerResp.body as {
+    form: {
+      isAuthForm: boolean;
+      hasOAuthOrCaptcha: boolean;
+      requiresLiveScreen?: boolean;
+      captchaImage?: unknown;
+    } | null;
+  }).form;
+  assert.ok(composerForm);
+  assert.equal(composerForm.isAuthForm, false, "header mini-login on a post composer page must not activate QuickFill");
+  assert.equal(composerForm.hasOAuthOrCaptcha, false, "composer CAPTCHA must not flag OAuth/CAPTCHA");
+  assert.equal(composerForm.requiresLiveScreen, undefined);
+  assert.equal(composerForm.captchaImage ?? null, null);
+
+  // Bug 2: Login page with image CAPTCHA AND closed-shadow Turnstile hidden response input
+  // (no visible iframe): forces Live Screen, omits captchaImage, and blocks server-side submit.
+  await worker.setPage("closed-shadow-turnstile-and-image-captcha");
+  const turnstileResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(turnstileResp.status, 200);
+  const turnstileForm = (turnstileResp.body as {
+    form: {
+      signature: string;
+      isAuthForm: boolean;
+      hasOAuthOrCaptcha: boolean;
+      requiresLiveScreen?: boolean;
+      captchaImage?: unknown;
+    } | null;
+  }).form;
+  assert.ok(turnstileForm);
+  assert.equal(turnstileForm.isAuthForm, true);
+  assert.equal(turnstileForm.hasOAuthOrCaptcha, true);
+  assert.equal(turnstileForm.requiresLiveScreen, true);
+  assert.equal(turnstileForm.captchaImage ?? null, null, "image CAPTCHA preview must not be offered alongside Turnstile");
+
+  const controlledReject = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: turnstileForm.signature,
+    values: [
+      { id: "ego-field-0", value: "alice" },
+      { id: "ego-field-1", value: "secret" },
+    ],
+    submit: true,
+    mode: "controlled",
+  });
+  assert.equal(controlledReject.status, 200);
+  const controlledBody = controlledReject.body as {
+    ok: boolean;
+    submitted: boolean;
+    reason?: string;
+  };
+  assert.equal(controlledBody.ok, false);
+  assert.equal(controlledBody.submitted, false);
+  assert.equal(controlledBody.reason, "requires_live_screen");
+  assert.equal(await worker.readSubmitted(), null, "submit button must never be clicked when requiresLiveScreen is true");
+
+  // Inline mode also rejects with requires_live_screen, completed: false, and restores waiting ownership.
+  await worker.setSpaces([{ id: 1, name: "portal", ownership: "agentDelegatedToUser" }]);
+  const inlineReject = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: turnstileForm.signature,
+    values: [
+      { id: "ego-field-0", value: "alice" },
+      { id: "ego-field-1", value: "secret" },
+    ],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal(inlineReject.status, 200);
+  const inlineBody = inlineReject.body as {
+    ok: boolean;
+    submitted: boolean;
+    completed?: boolean;
+    reason?: string;
+  };
+  assert.equal(inlineBody.ok, false);
+  assert.equal(inlineBody.submitted, false);
+  assert.equal(inlineBody.completed, false);
+  assert.equal(inlineBody.reason, "requires_live_screen");
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+  assert.equal(await worker.readSubmitted(), null);
+});
+
+test("inline QuickFill submit with sync alert() or post-submit eval failure never returns completed: true", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Bug 2b (part 1): Inline submit click triggers a synchronous JS alert() that holds Runtime.callFunctionOn.
+  await worker.setPage("inline-submit-sync-alert");
+  await worker.setSpaces([{ id: 1, name: "alert-login", ownership: "agentDelegatedToUser" }]);
+  const alertInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(alertInspect.status, 200);
+  const alertSig = (alertInspect.body as { form: { signature: string } }).form.signature;
+
+  const submitStartedAt = Date.now();
+  const alertSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: alertSig,
+    values: [
+      { id: "ego-field-0", value: "bob" },
+      { id: "ego-field-1", value: "wrong-pw" },
+    ],
+    submit: true,
+    mode: "inline",
+  });
+  const submitElapsedMs = Date.now() - submitStartedAt;
+  assert.equal(alertSubmit.status, 200);
+  assert.ok(submitElapsedMs < 1500, `sync alert submit must return promptly (<1500ms), took ${submitElapsedMs}ms`);
+  const alertBody = alertSubmit.body as {
+    ok: boolean;
+    submitted: boolean;
+    completed?: boolean;
+    reason?: string;
+  };
+  assert.equal(alertBody.ok, false);
+  assert.equal(alertBody.submitted, true);
+  assert.equal(alertBody.completed, false);
+  assert.equal(alertBody.reason, "dialog_open");
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+
+  // Opening SSE /events immediately publishes state.dialog with the recorded alert message.
+  await worker.setSpaces([{ id: 1, name: "alert-login", ownership: "agent" }]);
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(
+    () => events.some((event) => event.type === "state" && event.dialog !== null && event.dialog !== undefined),
+    5000,
+    "state event carrying recorded sync alert dialog",
+  );
+  const dialogState = events.find((event) => event.type === "state" && event.dialog != null);
+  assert.deepEqual(dialogState?.dialog, {
+    kind: "alert",
+    message: "아이디 또는 비밀번호가 올바르지 않습니다.",
+    defaultValue: null,
+  });
+
+  // Dismissing the dialog clears state.dialog and unblocks the target cleanly.
+  const dismissResp = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "t1",
+    method: "Page.handleJavaScriptDialog",
+    params: { accept: true },
+  });
+  assert.equal(dismissResp.status, 200);
+  await waitFor(
+    () => events.filter((event) => event.type === "state").at(-1)?.dialog === null,
+    5000,
+    "state dialog cleared after dismissal",
+  );
+  sse.close();
+
+  // Bug 2b (part 2): Inline submit whose post-submit Runtime.evaluate fails returns page_busy and restores waiting.
+  await worker.setPage("inline-submit-eval-fails");
+  await worker.setSpaces([{ id: 1, name: "busy-login", ownership: "agentDelegatedToUser" }]);
+  const busyInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(busyInspect.status, 200);
+  const busySig = (busyInspect.body as { form: { signature: string } }).form.signature;
+
+  const busySubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: busySig,
+    values: [{ id: "ego-field-0", value: "pw-busy" }],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal(busySubmit.status, 200);
+  const busyBody = busySubmit.body as {
+    ok: boolean;
+    submitted: boolean;
+    completed?: boolean;
+    reason?: string;
+  };
+  assert.equal(busyBody.ok, false);
+  assert.equal(busyBody.submitted, true);
+  assert.equal(busyBody.completed, false);
+  assert.equal(busyBody.reason, "page_busy");
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+});
+
+test("pre-existing JS dialog survives Page.enable timeout, bounds emulation and tap, and resumes after dismissal", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Bug 3 & 4: Simulate a tab with a pre-existing alert where Page.enable hangs on initial attach
+  // while Page.startScreencast and Page.getNavigationHistory succeed.
+  await worker.setPage("preexisting-dialog-page");
+  await worker.setPreexistingDialog(true);
+
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+
+  await waitFor(
+    () => events.some((event) => event.type === "state" && event.dialog != null),
+    5000,
+    "initial state with synthesized dialog and history metadata",
+  );
+  assert.equal(events.some((event) => event.type === "error"), false, "openStream must not emit an error event");
+  const initialState = events.find((event) => event.type === "state" && event.dialog != null);
+  assert.equal(initialState?.url, "https://board.example.test/write");
+  assert.equal(initialState?.title, "Board Write");
+  assert.deepEqual(initialState?.dialog, { kind: "alert", message: "", defaultValue: null });
+
+  // Wait past SETTLE_FIRST_MS (180ms) and confirm blocking Page.captureScreenshot is skipped.
+  await sleep(300);
+  assert.equal(worker.count("Page.captureScreenshot"), 0, "captureScreenshot must be skipped while dialog is open");
+  assert.equal(worker.count("Page.enable"), 1);
+
+  // /emulation mobile override is skipped cleanly without calling Emulation.setDeviceMetricsOverride.
+  const emuStartedAt = Date.now();
+  const emuResp = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile&width=390&height=660");
+  assert.equal(emuResp.status, 200);
+  assert.deepEqual(emuResp.body, { ok: true, preset: "mobile" });
+  assert.ok(Date.now() - emuStartedAt < 500, "/emulation must return immediately while dialog is open");
+  assert.equal(worker.count("Emulation.setDeviceMetricsOverride"), 0);
+
+  // /input/tap returns immediately without hanging or dispatching mouse events.
+  const tapStartedAt = Date.now();
+  const tapResp = await worker.request("POST", "/input/tap", {
+    spaceId: 1,
+    targetId: "t1",
+    x: 100,
+    y: 120,
+    clickCount: 1,
+  });
+  assert.equal(tapResp.status, 200);
+  assert.deepEqual(tapResp.body, {
+    ok: true,
+    focusedInput: { editable: false, inputType: "text", placeholder: null },
+  });
+  assert.ok(Date.now() - tapStartedAt < 500, "/input/tap must return immediately while dialog is open");
+  assert.equal(worker.count("Input.dispatchMouseEvent"), 0);
+
+  // POST /cdp Page.handleJavaScriptDialog dismisses the dialog, clears state.dialog,
+  // re-runs Page.enable, and resumes normal Page.captureScreenshot frames.
+  const dismissResp = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "t1",
+    method: "Page.handleJavaScriptDialog",
+    params: { accept: true },
+  });
+  assert.equal(dismissResp.status, 200);
+
+  await waitFor(
+    () => events.filter((event) => event.type === "state").at(-1)?.dialog === null,
+    5000,
+    "state.dialog cleared after Page.handleJavaScriptDialog",
+  );
+  await waitFor(() => worker.count("Page.enable") >= 2, 5000, "Page.enable re-run after dialog dismissal");
+  await waitFor(
+    () => worker.count("Page.captureScreenshot") >= 1 && events.some((event) => event.type === "frame"),
+    5000,
+    "normal captureScreenshot frame resumed after dialog dismissal",
+  );
+  assert.equal(events.some((event) => event.type === "error"), false, "no error events throughout dialog recovery");
+});
+
+test("cross-space Page.handleJavaScriptDialog rejects unowned targetId with 404 and never attaches", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Unowned targetId must fall through to withSpace ownership check and return 404 without attaching.
+  const spoofed = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "foreign-space-tab-99",
+    method: "Page.handleJavaScriptDialog",
+    params: { accept: true },
+  });
+  assert.equal(spoofed.status, 404);
+  assert.deepEqual(spoofed.body, { error: "target_not_in_space" });
+  assert.equal(worker.count("Target.attachToTarget"), 0, "must never attach to an unowned targetId");
+  assert.equal(worker.count("Page.handleJavaScriptDialog"), 0, "must never forward dialog dismissal to an unowned target");
+
+  // Non-timeout Page.enable failure on openStream fails cleanly with error event instead of synthesizing a dialog.
+  await worker.failCdp("Page.enable");
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(
+    () => events.some((event) => event.type === "error" && event.code === "attach"),
+    5000,
+    "attach error on non-timeout Page.enable failure",
+  );
+  assert.equal(events.some((event) => event.type === "state" && event.dialog != null), false);
+});
+
+test("phantom Page.enable timeout followed by No dialog is showing does not re-synthesize dialog loop", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Frozen/slow tab: Page.enable times out AND Page.handleJavaScriptDialog reports "No dialog is showing".
+  await worker.setPage("preexisting-dialog-page");
+  await worker.setPreexistingDialog(true);
+  await worker.setNoDialogOnHandle(true);
+
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+
+  await waitFor(
+    () => events.some((event) => event.type === "state" && event.dialog != null),
+    5000,
+    "initial synthesized dialog state",
+  );
+
+  const dismissResp = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "t1",
+    method: "Page.handleJavaScriptDialog",
+    params: { accept: true },
+  });
+  assert.equal(dismissResp.status, 200);
+  assert.deepEqual(dismissResp.body, { result: null });
+
+  await waitFor(
+    () => events.filter((event) => event.type === "state").at(-1)?.dialog === null,
+    5000,
+    "dialog cleared immediately on No dialog is showing",
+  );
+  // Wait past follow-up Page.enable timeout (2000ms) and confirm no phantom dialog is re-synthesized.
+  await waitFor(() => worker.count("Page.enable") >= 2, 5000, "follow-up Page.enable attempted");
+  await sleep(2300);
+  const states = events.filter((event) => event.type === "state");
+  assert.equal(states.at(-1)?.dialog, null, "noDialog dismissal must never re-synthesize a phantom dialog");
+});
+
+test("externally dismissed openDialogs recovers automatically on POST /form/inspect and openStream", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. Trigger sync alert via inline submit so openDialogs records the dialog.
+  await worker.setPage("inline-submit-sync-alert");
+  await worker.setSpaces([{ id: 1, name: "ext-dismiss", ownership: "agentDelegatedToUser" }]);
+  const firstInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const sig = (firstInspect.body as { form: { signature: string } }).form.signature;
+
+  const submitRes = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: sig,
+    values: [
+      { id: "ego-field-0", value: "carol" },
+      { id: "ego-field-1", value: "pw1" },
+    ],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal((submitRes.body as { reason?: string }).reason, "dialog_open");
+
+  // While dialog is genuinely open, POST /form/inspect liveness probe times out and returns form: null.
+  const whileOpenInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(whileOpenInspect.status, 200);
+  assert.equal((whileOpenInspect.body as { form: unknown }).form, null);
+
+  // User dismisses dialog externally on desktop; next POST /form/inspect probes JS thread, clears openDialogs, and succeeds.
+  await worker.dismissDialogExternally();
+  const recoveredInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(recoveredInspect.status, 200);
+  const recoveredForm = (recoveredInspect.body as { form: { isAuthForm: boolean; signature: string } | null }).form;
+  assert.ok(recoveredForm, "externally dismissed dialog must not permanently poison /form/inspect");
+  assert.equal(recoveredForm.isAuthForm, true);
+
+  // 2. Trigger another sync alert, dismiss externally, then open SSE /events and verify openStream auto-clears stale dialog.
+  const submitRes2 = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: recoveredForm.signature,
+    values: [
+      { id: "ego-field-0", value: "carol" },
+      { id: "ego-field-1", value: "pw2" },
+    ],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal((submitRes2.body as { reason?: string }).reason, "dialog_open");
+  await worker.dismissDialogExternally();
+
+  await worker.setSpaces([{ id: 1, name: "ext-dismiss", ownership: "agent" }]);
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(
+    () => events.some((event) => event.type === "state" && event.dialog === null && event.form != null),
+    5000,
+    "openStream cleared stale openDialogs and published live form state",
+  );
+  assert.equal(events.some((event) => event.type === "state" && event.dialog != null), false);
+  await waitFor(() => events.some((event) => event.type === "frame"), 5000, "frames resume cleanly");
+});
+
+test("modal dialog login, login-sidebar, /author/write route, split aside login, and hidden Turnstile modals classify accurately", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. Modal <dialog> login over a page with a large comment <textarea> stays isAuthForm: true.
+  await worker.setPage("modal-dialog-login-over-comment-textarea");
+  const modalResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const modalForm = (modalResp.body as {
+    form: { isAuthForm: boolean; fields: Array<{ kind: string }> } | null;
+  }).form;
+  assert.ok(modalForm);
+  assert.equal(modalForm.isAuthForm, true, "modal <dialog> login must not be suppressed by page composer");
+  assert.deepEqual(modalForm.fields.map((f) => f.kind), ["username", "password"]);
+
+  // 2. .login-sidebar on /login alongside a tiny feedback textarea stays isAuthForm: true.
+  await worker.setPage("login-sidebar-and-tiny-feedback-textarea");
+  const sidebarResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const sidebarForm = (sidebarResp.body as {
+    form: { isAuthForm: boolean; fields: Array<{ kind: string }> } | null;
+  }).form;
+  assert.ok(sidebarForm);
+  assert.equal(sidebarForm.isAuthForm, true, ".login-sidebar must not be treated as chrome");
+  assert.deepEqual(sidebarForm.fields.map((f) => f.kind), ["email", "password"]);
+
+  // 3. /author/write is recognized as a write route (not matching auth), suppressing header mini-login and composer
+  //    even when title and heading contain 인증.
+  await worker.setPage("author-write-route-with-mini-login");
+  const authorResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const authorForm = (authorResp.body as {
+    form: { isAuthForm: boolean; hasOAuthOrCaptcha: boolean; requiresLiveScreen?: boolean } | null;
+  }).form;
+  assert.ok(authorForm);
+  assert.equal(authorForm.isAuthForm, false, "/author/write composer and mini-login must be suppressed");
+  assert.equal(authorForm.hasOAuthOrCaptcha, false);
+  assert.equal(authorForm.requiresLiveScreen, undefined);
+
+  // 4. visibility: hidden and offscreen modals with cf-turnstile-response / g-recaptcha-response do NOT flag interactive CAPTCHA.
+  await worker.setPage("hidden-modal-turnstile-not-interactive");
+  const hiddenModalResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const hiddenModalForm = (hiddenModalResp.body as {
+    form: { isAuthForm: boolean; hasOAuthOrCaptcha: boolean; requiresLiveScreen?: boolean } | null;
+  }).form;
+  assert.ok(hiddenModalForm);
+  assert.equal(hiddenModalForm.isAuthForm, true);
+  assert.equal(hiddenModalForm.hasOAuthOrCaptcha, false, "hidden/offscreen CAPTCHA modal must not flag hasOAuthOrCaptcha");
+  assert.equal(hiddenModalForm.requiresLiveScreen, undefined, "hidden/offscreen CAPTCHA modal must not set requiresLiveScreen");
+
+  // 5. Split-screen <aside> login form is NOT suppressed by a lone non-auth search form.
+  await worker.setPage("aside-login-with-search-form");
+  const asideResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const asideForm = (asideResp.body as {
+    form: { isAuthForm: boolean; fields: Array<{ kind: string }> } | null;
+  }).form;
+  assert.ok(asideForm);
+  assert.equal(asideForm.isAuthForm, true, "<aside> login form must not be suppressed by a search form");
+  assert.deepEqual(asideForm.fields.map((f) => f.kind), ["email", "password"]);
 });

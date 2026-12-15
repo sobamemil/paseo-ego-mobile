@@ -10,14 +10,29 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 7;
+export const WORKER_SCRIPT_VERSION = 9;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
 // This expression runs in the page. Only field metadata leaves the execution context.
 const focusExpression = String.raw`(() => {
   let el = document.activeElement;
-  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  for (let depth = 0; el && depth < 8; depth += 1) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+      continue;
+    }
+    if (String(el.tagName || "").toUpperCase() === "IFRAME") {
+      try {
+        const inner = el.contentDocument && el.contentDocument.activeElement;
+        if (inner && inner !== el) {
+          el = inner;
+          continue;
+        }
+      } catch {}
+    }
+    break;
+  }
   const type = el?.tagName === "INPUT" ? String(el.type || "text").toLowerCase() : "text";
   const excluded = ["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color", "hidden"];
   const editable = el?.tagName === "TEXTAREA" || el?.isContentEditable === true ||
@@ -38,6 +53,10 @@ export function buildWorkerScript(): string {
 
 const IDLE_CHECK_MS = 5000;
 const CDP_TIMEOUT_MS = 15000;
+const DIALOG_PROBE_TIMEOUT_MS = 2500;
+const DIALOG_LIVENESS_TIMEOUT_MS = 400;
+const PAGE_ENABLE_TIMEOUT_MS = 2000;
+const EMULATION_TIMEOUT_MS = 3000;
 const SETTLE_FIRST_MS = 180;
 const SETTLE_AFTER_FRAME_MS = 240;
 const NUDGE_CAPTURE_MS = 80;
@@ -142,7 +161,28 @@ ${cdpSource}
   const originalOwnerships = new Map();
   const peekingSpaces = new Set();
   const activeEmulations = new Map();
+  const openDialogs = new Map();
+  const inFlightVerifiedTargets = new Map();
   let knownWaitingSpaces = false;
+
+  function enterVerifiedTarget(key) {
+    inFlightVerifiedTargets.set(key, (inFlightVerifiedTargets.get(key) || 0) + 1);
+  }
+
+  function leaveVerifiedTarget(key) {
+    const next = (inFlightVerifiedTargets.get(key) || 0) - 1;
+    if (next > 0) inFlightVerifiedTargets.set(key, next);
+    else inFlightVerifiedTargets.delete(key);
+  }
+
+  async function probeJsThreadAlive(spaceId, sessionId) {
+    const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
+      expression: "1",
+      returnByValue: true,
+      silent: true,
+    }, sessionId, DIALOG_LIVENESS_TIMEOUT_MS).catch(() => null);
+    return Boolean(evaluation && !evaluation.exceptionDetails && evaluation.result?.value === 1);
+  }
 
   async function resolveTargetSessionInfoUnlocked(spaceId, targetId, timeoutMs) {
     const stream = streams.get(spaceId + ":" + targetId);
@@ -165,7 +205,7 @@ ${cdpSource}
   async function clearSpaceEmulationsUnlocked(spaceId) {
     for (const [key, entry] of [...activeEmulations.entries()]) {
       if (entry.spaceId !== spaceId) continue;
-      await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, entry.sessionId)
+      await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, entry.sessionId, EMULATION_TIMEOUT_MS)
         .catch(() => {});
       if (entry.ephemeral && entry.sessionId) {
         await sendCDP(spaceId, "Target.detachFromTarget", { sessionId: entry.sessionId })
@@ -188,7 +228,7 @@ ${cdpSource}
   async function probeFocusedInput(spaceId, session) {
     const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
       expression: FOCUS_EXPRESSION, returnByValue: true, silent: true,
-    }, session).catch(() => null);
+    }, session, DIALOG_PROBE_TIMEOUT_MS).catch(() => null);
     const focus = evaluation?.result?.value;
     return {
       editable: focus?.editable === true,
@@ -300,9 +340,20 @@ ${spaceRoutes}
           sendJson(res, 400, { error: "invalid tap" });
           return;
         }
+        const key = spaceId + ":" + targetId;
+        const emptyFocus = { editable: false, inputType: "text", placeholder: null };
+        const liveStream = streams.get(key);
+        if (openDialogs.has(key) || liveStream?.dialog) {
+          sendJson(res, 200, { ok: true, focusedInput: emptyFocus });
+          return;
+        }
         const outcome = await withSpace(spaceId, async () => {
+          if (openDialogs.has(key) || streams.get(key)?.dialog) {
+            return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
+          }
           const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
           if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+          enterVerifiedTarget(key);
           try {
             // The first tap of a double tap already dispatched click 1 on its
             // release, so only this one press/release pair is sent, carrying
@@ -312,8 +363,17 @@ ${spaceRoutes}
               { ...mouse, type: "mousePressed", buttons: 1 }, sessionInfo.sessionId);
             await sendCDP(spaceId, "Input.dispatchMouseEvent",
               { ...mouse, type: "mouseReleased", buttons: 0 }, sessionInfo.sessionId);
-            return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, sessionInfo.sessionId) } };
+            if (openDialogs.has(key) || streams.get(key)?.dialog) {
+              return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
+            }
+            const focusedInput = await probeFocusedInput(spaceId, sessionInfo.sessionId);
+            const stream = streams.get(key);
+            if (stream && typeof stream.nudgeCapture === "function") {
+              stream.nudgeCapture();
+            }
+            return { status: 200, body: { ok: true, focusedInput } };
           } finally {
+            leaveVerifiedTarget(key);
             await detachEphemeralSession(spaceId, sessionInfo);
           }
         });
@@ -332,7 +392,16 @@ ${spaceRoutes}
           sendJson(res, 400, { error: "invalid focus probe" });
           return;
         }
+        const key = spaceId + ":" + targetId;
+        const emptyFocus = { editable: false, inputType: "text", placeholder: null };
+        if (openDialogs.has(key) || streams.get(key)?.dialog) {
+          sendJson(res, 200, { ok: true, focusedInput: emptyFocus });
+          return;
+        }
         const outcome = await withSpace(spaceId, async () => {
+          if (openDialogs.has(key) || streams.get(key)?.dialog) {
+            return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
+          }
           const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
           if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
           try {

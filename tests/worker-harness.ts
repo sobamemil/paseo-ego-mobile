@@ -59,6 +59,9 @@ interface FakeWorker {
   readEgoState(): Promise<FakeEgoState>;
   failCdp(method: string | null): Promise<void>;
   failEgo(method: string | null, times?: number): Promise<void>;
+  setPreexistingDialog(active: boolean): Promise<void>;
+  setNoDialogOnHandle(active: boolean): Promise<void>;
+  dismissDialogExternally(): Promise<void>;
   readSubmitted(): Promise<unknown>;
   hold(method: string): Promise<void>;
   release(method: string): Promise<void>;
@@ -98,10 +101,21 @@ let fixedShot = null;
 let scrollCalls = [];
 let focused = null;
 let blocked = null;
+let preexistingDialog = false;
+let noDialogOnHandle = false;
+const PREEXISTING_DIALOG_BLOCKED_METHODS = new Set([
+  "Page.enable",
+  "Page.captureScreenshot",
+  "Emulation.setDeviceMetricsOverride",
+  "Input.dispatchMouseEvent",
+  "Runtime.evaluate",
+  "Page.getLayoutMetrics",
+]);
 let failingCdpMethod = null;
 let failingEgoMethod = null;
 let failingEgoRemaining = 0;
 let fakeSpaces = [{ id: 1, name: "space", ownership: "agent" }];
+let emulatedViewport = null;
 let fakeProfiles = [
   { id: "prof-1", name: "Work Profile" },
   { id: "Profile 9", name: "" },
@@ -119,6 +133,8 @@ let pageState = {
   activeElement: null,
   lastSubmission: null,
   captchaVersion: 0,
+  openSyncDialog: null,
+  failEvalAfterSubmit: false,
 };
 class FakeHTMLInputElement {}
 Object.defineProperty(FakeHTMLInputElement.prototype, "value", {
@@ -247,6 +263,8 @@ function loadScenario(name) {
   pageState.lastSubmission = null;
   pageState.activeElement = null;
   pageState.captchaVersion = 0;
+  pageState.openSyncDialog = null;
+  pageState.failEvalAfterSubmit = false;
   if (name === "hn-login") {
     const acct1 = makeEl("input", { type: "text", name: "acct", value: "SECRET_PREFILLED_USER" });
     const pw1 = makeEl("input", { type: "password", name: "pw", value: "" });
@@ -1078,11 +1096,490 @@ function loadScenario(name) {
     ]);
     return;
   }
+  if (name === "dcinside-post-composer") {
+    pageState.captchaVersion = 1;
+    const nick = makeEl("input", { type: "text", attrs: { title: "닉네임" }, value: "ㅇㅇ" });
+    const postPw = makeEl("input", { type: "password", name: "password", placeholder: "비밀번호" });
+    const decoyPw = makeEl("input", {
+      type: "password", name: "password",
+      style: { display: "block", visibility: "visible", opacity: "0" },
+      rect: { left: 0, top: 0, width: 1, height: 1 },
+    });
+    const captchaImg = makeEl("img", {
+      id: "captcha_img",
+      attrs: { src: "/captcha.png", alt: "보안문자" },
+      rect: { left: 40, top: 120, width: 140, height: 48 },
+    });
+    const captchaInput = makeEl("input", { type: "text", name: "code", placeholder: "코드 3자리 입력" });
+    const subject = makeEl("input", { type: "text", name: "subject", value: "글 제목" });
+    const editorIframe = makeEl("iframe", {
+      id: "tx_canvas_wysiwyg",
+      attrs: { title: "글쓰기 영역" },
+      rect: { left: 20, top: 220, width: 900, height: 420 },
+    });
+    const submitBtn = makeEl("button", { type: "submit", textContent: "등록" });
+    pageState.location = {
+      href: "https://gall.dcinside.com/mgallery/board/write/?id=test",
+      origin: "https://gall.dcinside.com",
+      pathname: "/mgallery/board/write/",
+    };
+    pageState.title = "글쓰기 - 마이너 갤러리";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", { attrs: { action: "/board/forms/article_submit" } }, [
+        nick, postPw, decoyPw, makeEl("div", {}, [captchaImg, captchaInput]), subject, editorIframe, submitBtn,
+      ]),
+    ]);
+    return;
+  }
+  if (name === "decoy-passwords-and-rich-labels") {
+    const corpInput = makeEl("input", { type: "text", name: "f_98213" });
+    const deptInput = makeEl("input", { type: "text", name: "dept_991122" });
+    const empInput = makeEl("input", { type: "text", name: "id_887766", attrs: { title: "사번" } });
+    const orgInput = makeEl("input", { type: "text", name: "organizationName" });
+    const realPw = makeEl("input", { type: "password", name: "password" });
+    const blindPw = makeEl("input", {
+      type: "password", name: "trap_blind",
+      style: { display: "block", visibility: "visible", clip: "rect(0px, 0px, 0px, 0px)" },
+      rect: { left: 0, top: 0, width: 1, height: 1 },
+    });
+    const clipPathPw = makeEl("input", {
+      type: "password", name: "trap_clippath",
+      style: { display: "block", visibility: "visible", clipPath: "inset(50%)" },
+    });
+    const wrapperClipPw = makeEl("div", {
+      style: { display: "block", visibility: "visible", overflow: "hidden" },
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    }, [makeEl("input", { type: "password", name: "trap_wrapper_overflow" })]);
+    const wrapperOpacityPw = makeEl("div", {
+      style: { display: "block", visibility: "visible", opacity: "0" },
+    }, [makeEl("input", { type: "password", name: "trap_wrapper_opacity" })]);
+    const opacityPw = makeEl("input", {
+      type: "password", name: "trap_opacity",
+      style: { display: "block", visibility: "visible", opacity: "0" },
+    });
+    const offscreenPw = makeEl("input", {
+      type: "password", name: "trap_offscreen",
+      rect: { left: -9999, top: 20, width: 200, height: 32 },
+    });
+    pageState.location = {
+      href: "https://corp.example.test/login",
+      origin: "https://corp.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Corp Login";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        makeEl("div", {}, [makeEl("span", { textContent: "회사명" }), corpInput]),
+        makeEl("dl", {}, [makeEl("dt", { textContent: "부서 코드" }), makeEl("dd", {}, [deptInput])]),
+        empInput,
+        makeEl("div", { attrs: { role: "alert" }, textContent: "Invalid input" }),
+        orgInput,
+        makeEl("div", { textContent: "alice@corp.com" }),
+        realPw,
+        blindPw,
+        clipPathPw,
+        wrapperClipPw,
+        wrapperOpacityPw,
+        opacityPw,
+        offscreenPw,
+        makeEl("button", { type: "submit", textContent: "로그인" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "login-with-duo-iframe-and-opacity-otp") {
+    const otpInput = makeEl("input", {
+      type: "text", name: "code",
+      attrs: { autocomplete: "one-time-code", inputmode: "numeric" },
+      style: { display: "block", visibility: "visible", opacity: "0" },
+      rect: { left: 20, top: 60, width: 240, height: 48 },
+    });
+    const duoIframe = makeEl("iframe", {
+      id: "duo_iframe",
+      attrs: { src: "https://api-1234.duosecurity.com/frame/web/v1/auth", title: "Duo Prompt" },
+      rect: { left: 20, top: 120, width: 400, height: 330 },
+    });
+    pageState.location = {
+      href: "https://sso.example.test/mfa",
+      origin: "https://sso.example.test",
+      pathname: "/mfa",
+    };
+    pageState.title = "Two-factor Sign in";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [otpInput, duoIframe, makeEl("button", { type: "submit", textContent: "Verify" })]),
+    ]);
+    return;
+  }
+  if (name === "sr-only-labels-and-overflow-axis") {
+    const blindLabel = makeEl("label", {
+      htmlFor: "blind_uid",
+      className: "sr-only blind",
+      textContent: "아이디",
+      style: { display: "block", visibility: "visible", overflow: "hidden", clip: "rect(0px, 0px, 0px, 0px)" },
+      rect: { left: 0, top: 0, width: 1, height: 1 },
+    });
+    const blindInput = makeEl("input", { id: "blind_uid", type: "text", name: "f_12345" });
+    const hiddenDisplayLabel = makeEl("label", {
+      htmlFor: "pw_12345",
+      textContent: "숨김 라벨",
+      style: { display: "none", visibility: "visible" },
+    });
+    const bracketPw = makeEl("input", { id: "pw_12345", type: "password", name: "user[password]" });
+    const errSibling = makeEl("span", { className: "err_msg", textContent: "입력 오류" });
+    const spacedUserInput = makeEl("input", { type: "text", name: "user_id" });
+    const otpSibling = makeEl("span", { textContent: "인증번호" });
+    const otpInput = makeEl("input", { type: "text", name: "f_99901" });
+    const confirmPwSibling = makeEl("span", { textContent: "비밀번호 확인" });
+    const confirmPwInput = makeEl("input", { type: "password", name: "ctl00$Main$txtPass" });
+    const standaloneSubmitSibling = makeEl("span", { textContent: "로그인" });
+    const companyInput = makeEl("input", { type: "text", name: "user[company]", id: "companyCode" });
+    const use2Iframe = makeEl("iframe", {
+      id: "phase2_frame",
+      attrs: { src: "https://use2.example.test/auth-widget", title: "Base2 Helper" },
+      rect: { left: 20, top: 240, width: 320, height: 180 },
+    });
+    const overflowXWrapper = makeEl("div", {
+      style: { display: "block", visibility: "visible", overflowX: "clip", overflowY: "visible" },
+      rect: { left: 0, top: 0, width: 393, height: 0 },
+    }, [
+      makeEl("form", {}, [
+        blindLabel,
+        blindInput,
+        hiddenDisplayLabel,
+        bracketPw,
+        makeEl("div", {}, [errSibling, spacedUserInput]),
+        makeEl("div", {}, [otpSibling, otpInput]),
+        makeEl("div", {}, [confirmPwSibling, confirmPwInput]),
+        makeEl("div", {}, [standaloneSubmitSibling, companyInput]),
+        use2Iframe,
+        makeEl("button", { type: "submit", textContent: "로그인" }),
+      ]),
+    ]);
+    pageState.location = {
+      href: "https://bank.example.test/login",
+      origin: "https://bank.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Bank Login";
+    pageState.body = makeEl("body", {}, [overflowXWrapper]);
+    return;
+  }
+  if (name === "framework-wire-names-login") {
+    const emailInput = makeEl("input", { type: "email", name: "loginForm:email" });
+    const bracketPw = makeEl("input", { type: "password", name: "user[password]" });
+    const dotPw = makeEl("input", { type: "password", name: "auth.password" });
+    const aspPw = makeEl("input", { type: "password", name: "ctl00$Main$txtPass" });
+    pageState.location = {
+      href: "https://enterprise.example.test/login",
+      origin: "https://enterprise.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Enterprise Sign in";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [emailInput, bracketPw, dotPw, aspPw, makeEl("button", { type: "submit", textContent: "Sign in" })]),
+    ]);
+    return;
+  }
+  if (name === "se2-editor-composer") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "비밀번호" });
+    const se2Iframe = makeEl("iframe", {
+      attrs: { src: "https://cafe.example.test/se2/SmartEditor2Skin.html" },
+      rect: { left: 10, top: 100, width: 600, height: 300 },
+    });
+    pageState.location = {
+      href: "https://cafe.example.test/write",
+      origin: "https://cafe.example.test",
+      pathname: "/write",
+    };
+    pageState.title = "글쓰기";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [pw, se2Iframe, makeEl("button", { type: "submit", textContent: "등록" })]),
+    ]);
+    return;
+  }
+  if (name === "header-mini-login-and-dcinside-composer") {
+    pageState.captchaVersion = 1;
+    const headerForm = makeEl("form", { attrs: { action: "/member/login" } }, [
+      makeEl("input", { type: "text", name: "user_id", placeholder: "아이디" }),
+      makeEl("input", { type: "password", name: "pw", placeholder: "비밀번호" }),
+      makeEl("button", { type: "submit", textContent: "로그인" }),
+    ]);
+    const header = makeEl("header", { className: "gnb" }, [headerForm]);
+    const nick = makeEl("input", { id: "gall_nick_name", type: "text", name: "name", placeholder: "닉네임", value: "ㅇㅇ" });
+    const postPw = makeEl("input", { id: "password", type: "password", name: "password", placeholder: "비밀번호" });
+    const captchaImg = makeEl("img", {
+      id: "captcha_img",
+      attrs: { src: "/captcha.png", alt: "보안문자" },
+      rect: { left: 40, top: 160, width: 140, height: 48 },
+    });
+    const code = makeEl("input", { id: "code", type: "text", name: "code", placeholder: "보안코드" });
+    const subject = makeEl("input", { id: "subject", type: "text", name: "subject", placeholder: "제목" });
+    const summernote = makeEl("div", {
+      className: "note-editable",
+      attrs: { contenteditable: "true" },
+      rect: { left: 20, top: 260, width: 900, height: 360 },
+    });
+    const writeForm = makeEl("form", { attrs: { action: "/board/forms/article_submit" } }, [
+      nick,
+      postPw,
+      makeEl("div", {}, [captchaImg, code]),
+      subject,
+      summernote,
+      makeEl("button", { type: "submit", textContent: "등록" }),
+    ]);
+    pageState.location = {
+      href: "https://gall.dcinside.com/mgallery/board/write/?id=test",
+      origin: "https://gall.dcinside.com",
+      pathname: "/mgallery/board/write/",
+    };
+    pageState.title = "글쓰기 - 마이너 갤러리";
+    pageState.body = makeEl("body", {}, [header, writeForm]);
+    return;
+  }
+  if (name === "closed-shadow-turnstile-and-image-captcha") {
+    pageState.captchaVersion = 1;
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const captchaImg = makeEl("img", {
+      id: "captcha_pic",
+      attrs: { src: "/captcha.png", alt: "captcha" },
+      rect: { left: 24, top: 180, width: 140, height: 48 },
+      complete: true,
+      naturalWidth: 140,
+    });
+    const captchaInput = makeEl("input", {
+      id: "captcha_text",
+      type: "text",
+      name: "captcha_text",
+      placeholder: "Security code",
+    });
+    const turnstileHidden = makeEl("input", {
+      id: "cf-chl-widget-abc12_response",
+      type: "hidden",
+      name: "cf-turnstile-response",
+      value: "",
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    });
+    const submit = makeEl("button", {
+      type: "submit",
+      textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "closed-shadow-turnstile-should-not-submit" };
+      },
+    });
+    pageState.location = {
+      href: "https://portal.example.test/login",
+      origin: "https://portal.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Portal Login";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        user,
+        pw,
+        makeEl("div", { id: "captcha_box" }, [captchaImg, captchaInput]),
+        makeEl("div", { id: "turnstile_host" }, [turnstileHidden]),
+        submit,
+      ]),
+    ]);
+    return;
+  }
+  if (name === "inline-submit-sync-alert") {
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const submit = makeEl("button", {
+      type: "submit",
+      textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "sync-alert", user: user.value, pw: pw.value };
+        pageState.openSyncDialog = {
+          type: "alert",
+          message: "아이디 또는 비밀번호가 올바르지 않습니다.",
+        };
+      },
+    });
+    pageState.location = {
+      href: "https://auth.example.test/login",
+      origin: "https://auth.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [user, pw, submit])]);
+    return;
+  }
+  if (name === "inline-submit-eval-fails") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const submit = makeEl("button", {
+      type: "submit",
+      textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "eval-fails", pw: pw.value };
+        pageState.failEvalAfterSubmit = true;
+      },
+    });
+    pageState.location = {
+      href: "https://auth.example.test/login",
+      origin: "https://auth.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [pw, submit])]);
+    return;
+  }
+  if (name === "preexisting-dialog-page") {
+    pageState.location = {
+      href: "https://board.example.test/write",
+      origin: "https://board.example.test",
+      pathname: "/write",
+    };
+    pageState.title = "Board Write";
+    pageState.body = makeEl("body", {}, []);
+    return;
+  }
+  if (name === "modal-dialog-login-over-comment-textarea") {
+    const commentNick = makeEl("input", { type: "text", name: "nick", placeholder: "Name" });
+    const commentBody = makeEl("textarea", {
+      name: "comment",
+      placeholder: "Write a comment",
+      rect: { left: 20, top: 240, width: 520, height: 140 },
+    });
+    const commentForm = makeEl("form", { attrs: { action: "/comments" } }, [
+      commentNick,
+      commentBody,
+      makeEl("button", { type: "submit", textContent: "Post comment" }),
+    ]);
+    const modalLoginForm = makeEl("form", { attrs: { action: "/login" } }, [
+      makeEl("input", { type: "text", name: "username", placeholder: "Username" }),
+      makeEl("input", { type: "password", name: "password", placeholder: "Password" }),
+      makeEl("button", { type: "submit", textContent: "Sign in" }),
+    ]);
+    const modalDialog = makeEl("dialog", { attrs: { open: "" } }, [modalLoginForm]);
+    pageState.location = {
+      href: "https://blog.example.test/posts/42",
+      origin: "https://blog.example.test",
+      pathname: "/posts/42",
+    };
+    pageState.title = "Blog Post";
+    pageState.body = makeEl("body", {}, [commentForm, modalDialog]);
+    return;
+  }
+  if (name === "login-sidebar-and-tiny-feedback-textarea") {
+    const loginForm = makeEl("form", { attrs: { action: "/login" } }, [
+      makeEl("input", { type: "email", name: "email", placeholder: "Email" }),
+      makeEl("input", { type: "password", name: "password", placeholder: "Password" }),
+      makeEl("button", { type: "submit", textContent: "Sign in" }),
+    ]);
+    const sidebar = makeEl("div", { className: "login-sidebar" }, [loginForm]);
+    const tinyFeedback = makeEl("textarea", {
+      name: "feedback",
+      placeholder: "Feedback",
+      rect: { left: 20, top: 400, width: 150, height: 40 },
+    });
+    pageState.location = {
+      href: "https://app.example.test/login",
+      origin: "https://app.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [sidebar, tinyFeedback]);
+    return;
+  }
+  if (name === "author-write-route-with-mini-login") {
+    const headerForm = makeEl("form", { attrs: { action: "/login" } }, [
+      makeEl("input", { type: "text", name: "uid", placeholder: "아이디" }),
+      makeEl("input", { type: "password", name: "pw", placeholder: "비밀번호" }),
+      makeEl("button", { type: "submit", textContent: "로그인" }),
+    ]);
+    const writeForm = makeEl("form", { attrs: { action: "/author/posts" } }, [
+      makeEl("h2", { textContent: "본인인증 글쓰기" }),
+      makeEl("input", { type: "text", name: "subject", placeholder: "제목" }),
+      makeEl("textarea", {
+        name: "body",
+        placeholder: "내용",
+        rect: { left: 20, top: 200, width: 600, height: 240 },
+      }),
+      makeEl("button", { type: "submit", textContent: "등록" }),
+    ]);
+    pageState.location = {
+      href: "https://blog.example.test/author/write",
+      origin: "https://blog.example.test",
+      pathname: "/author/write",
+    };
+    pageState.title = "인증 게시판";
+    pageState.body = makeEl("body", {}, [makeEl("header", {}, [headerForm]), writeForm]);
+    return;
+  }
+  if (name === "hidden-modal-turnstile-not-interactive") {
+    const loginForm = makeEl("form", { attrs: { action: "/login" } }, [
+      makeEl("input", { type: "text", name: "username", placeholder: "Username" }),
+      makeEl("input", { type: "password", name: "password", placeholder: "Password" }),
+      makeEl("button", { type: "submit", textContent: "Sign in" }),
+    ]);
+    const hiddenTurnstileModal = makeEl("div", {
+      className: "inactive-modal",
+      style: { display: "block", visibility: "hidden" },
+    }, [
+      makeEl("input", {
+        id: "cf-chl-widget-hidden_response",
+        type: "hidden",
+        name: "cf-turnstile-response",
+        value: "",
+        rect: { left: 0, top: 0, width: 0, height: 0 },
+      }),
+    ]);
+    const offscreenRecaptchaModal = makeEl("div", {
+      className: "offscreen-modal",
+      rect: { left: -9999, top: 0, width: 300, height: 200 },
+    }, [
+      makeEl("textarea", {
+        name: "g-recaptcha-response",
+        rect: { left: -9999, top: 0, width: 0, height: 0 },
+      }),
+    ]);
+    pageState.location = {
+      href: "https://clean.example.test/login",
+      origin: "https://clean.example.test",
+      pathname: "/login",
+    };
+    pageState.title = "Login";
+    pageState.body = makeEl("body", {}, [loginForm, hiddenTurnstileModal, offscreenRecaptchaModal]);
+    return;
+  }
+  if (name === "aside-login-with-search-form") {
+    const asideLogin = makeEl("aside", {}, [
+      makeEl("form", { attrs: { action: "/login" } }, [
+        makeEl("input", { type: "email", name: "email", placeholder: "Email" }),
+        makeEl("input", { type: "password", name: "password", placeholder: "Password" }),
+        makeEl("button", { type: "submit", textContent: "Sign in" }),
+      ]),
+    ]);
+    const mainSearch = makeEl("main", {}, [
+      makeEl("form", { attrs: { action: "/search" } }, [
+        makeEl("input", { type: "search", name: "q", placeholder: "Search" }),
+        makeEl("button", { type: "submit", textContent: "Search" }),
+      ]),
+    ]);
+    pageState.location = {
+      href: "https://split.example.test/",
+      origin: "https://split.example.test",
+      pathname: "/",
+    };
+    pageState.title = "Welcome";
+    pageState.body = makeEl("body", {}, [asideLogin, mainSearch]);
+    return;
+  }
   pageState.location = { href: "https://example.test/", origin: "https://example.test", pathname: "/" };
   pageState.title = "Tab";
   pageState.body = makeEl("body", {}, []);
 }
 function field(x) {
+  if (x === 8) {
+    const innerBody = { tagName: "BODY", isContentEditable: true };
+    innerBody.scrollIntoView = (opts) => {
+      scrollCalls.push({ tagName: innerBody.tagName, type: "", opts });
+    };
+    return { tagName: "IFRAME", contentDocument: { activeElement: innerBody } };
+  }
   const element = [
     { tagName: "INPUT", type: "PASSWORD", placeholder: "PIN" },
     { tagName: "INPUT", type: "email", placeholder: "a".repeat(80) },
@@ -1162,7 +1659,18 @@ globalThis.ego = {
       method: msg.method, params: msg.params || {}, sessionId: msg.sessionId ?? null,
     }) + "\\n");
     queueMicrotask(() => {
-      if (failingCdpMethod && msg.method === failingCdpMethod) {
+      if ((preexistingDialog || blocked !== null) && PREEXISTING_DIALOG_BLOCKED_METHODS.has(msg.method)) {
+        return;
+      }
+      if (noDialogOnHandle && msg.method === "Page.handleJavaScriptDialog") {
+        globalThis.ego.onCDPMessage({
+          id: msg.id,
+          error: { message: "No dialog is showing" },
+        });
+        return;
+      }
+      if ((failingCdpMethod && msg.method === failingCdpMethod)
+          || (pageState.failEvalAfterSubmit && msg.method === "Runtime.evaluate")) {
         globalThis.ego.onCDPMessage({
           id: msg.id,
           error: { message: "CDP_FORCED_FAILURE_SECRET_DO_NOT_LEAK" },
@@ -1171,10 +1679,19 @@ globalThis.ego = {
       }
       let result = {};
       if (msg.method === "Target.attachToTarget") result = { sessionId: "sess-1" };
-      else if (msg.method === "Page.getLayoutMetrics") {
+      else if (msg.method === "Emulation.setDeviceMetricsOverride") {
+        emulatedViewport = {
+          clientWidth: Number(msg.params?.width) || 390,
+          clientHeight: Number(msg.params?.height) || 660,
+        };
+      } else if (msg.method === "Emulation.clearDeviceMetricsOverride") {
+        emulatedViewport = null;
+      } else if (msg.method === "Page.getLayoutMetrics") {
+        const vp = emulatedViewport || { clientWidth: 800, clientHeight: 600 };
         result = {
-          cssLayoutViewport: { clientWidth: 800, clientHeight: 600 },
-          layoutViewport: { clientWidth: 800, clientHeight: 600 },
+          cssVisualViewport: vp,
+          cssLayoutViewport: vp,
+          layoutViewport: vp,
         };
       } else if (msg.method === "Page.captureScreenshot") {
         // Deliberately NO metadata: this is the root-cause payload shape.
@@ -1195,14 +1712,20 @@ globalThis.ego = {
           });
           return;
         }
-      } else if (msg.method === "Page.handleJavaScriptDialog" && blocked !== null) {
-        globalThis.ego.onCDPMessage({ method: "Page.javascriptDialogClosed", sessionId: msg.sessionId });
-        globalThis.ego.onCDPMessage({ id: blocked, result: {} });
-        blocked = null;
+      } else if (msg.method === "Page.handleJavaScriptDialog") {
+        if (preexistingDialog) {
+          preexistingDialog = false;
+        } else if (blocked !== null) {
+          globalThis.ego.onCDPMessage({ method: "Page.javascriptDialogClosed", sessionId: msg.sessionId });
+          globalThis.ego.onCDPMessage({ id: blocked, result: {} });
+          blocked = null;
+        }
       } else if (msg.method === "Input.dispatchKeyEvent" && msg.params.type === "keyUp" && msg.params.key === "Enter"
           && pageState.location.pathname === "/signin") {
         pageState.location = { href: "https://spa.example.test/home", origin: "https://spa.example.test", pathname: "/home" };
         pageState.body = makeEl("body", {}, []);
+      } else if (msg.method === "Runtime.evaluate" && msg.params.expression === "1") {
+        result = { result: { type: "number", value: 1 } };
       } else if (msg.method === "Runtime.evaluate" && msg.params.expression === "globalThis") {
         result = { result: { type: "object", objectId: "global-1" } };
       } else if (msg.method === "Runtime.releaseObject") {
@@ -1231,7 +1754,24 @@ globalThis.ego = {
         const args = Array.isArray(msg.params.arguments)
           ? msg.params.arguments.map((entry) => entry && entry.value)
           : [];
-        result = { result: { value: fn(...args) } };
+        pageState.openSyncDialog = null;
+        const callValue = fn(...args);
+        if (pageState.openSyncDialog) {
+          const dlg = pageState.openSyncDialog;
+          pageState.openSyncDialog = null;
+          blocked = msg.id;
+          globalThis.ego.onCDPMessage({
+            method: "Page.javascriptDialogOpening",
+            sessionId: msg.sessionId,
+            params: {
+              type: dlg.type || "alert",
+              message: dlg.message || "",
+              defaultPrompt: dlg.defaultPrompt,
+            },
+          });
+          return;
+        }
+        result = { result: { value: callValue } };
       } else if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("selectPrimaryForm")) {
         const evalForm = Function(
           "document", "location", "getComputedStyle", "HTMLInputElement", "Event", "InputEvent",
@@ -1270,7 +1810,13 @@ globalThis.ego = {
       } else if (msg.method === "Runtime.evaluate") {
         result = { result: { value: JSON.stringify({ href: pageState.location.href, title: pageState.title }) } };
       } else if (msg.method === "Page.getNavigationHistory") {
-        result = { currentIndex: 0, entries: [{}, {}] };
+        result = {
+          currentIndex: 0,
+          entries: [
+            { url: pageState.location.href, title: pageState.title },
+            { url: "https://example.test/next", title: "Next" },
+          ],
+        };
       }
       const deliver = () => globalThis.ego.onCDPMessage({ id: msg.id, result });
       if (heldMethods.has(msg.method)) {
@@ -1331,6 +1877,16 @@ process.stdin.on("data", (chunk) => {
       failingEgoMethod = cmd.method || null;
       failingEgoRemaining = Number(cmd.times || 0);
       process.stdout.write("FAIL_EGO_ACK\\n");
+    } else if (cmd.cmd === "setPreexistingDialog") {
+      preexistingDialog = Boolean(cmd.active);
+      process.stdout.write("PREEXISTING_DIALOG_ACK\\n");
+    } else if (cmd.cmd === "setNoDialogOnHandle") {
+      noDialogOnHandle = Boolean(cmd.active);
+      process.stdout.write("NO_DIALOG_ON_HANDLE_ACK\\n");
+    } else if (cmd.cmd === "dismissDialogExternally") {
+      preexistingDialog = false;
+      blocked = null;
+      process.stdout.write("DISMISS_EXTERNAL_ACK\\n");
     } else if (cmd.cmd === "readSubmitted") {
       process.stdout.write("SUBMITTED:" + JSON.stringify(pageState.lastSubmission) + "\\n");
     } else if (cmd.cmd === "hold") {
@@ -1465,6 +2021,21 @@ export async function spawnFakeWorker(options: SpawnFakeWorkerOptions = {}): Pro
       const before = stdout.length;
       child.stdin!.write(JSON.stringify({ cmd: "failEgo", method, times }) + "\n");
       await waitFor(() => stdout.slice(before).includes("FAIL_EGO_ACK\n"), 5000, "fail ego ack");
+    },
+    async setPreexistingDialog(active: boolean) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "setPreexistingDialog", active }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("PREEXISTING_DIALOG_ACK\n"), 5000, "preexisting dialog ack");
+    },
+    async setNoDialogOnHandle(active: boolean) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "setNoDialogOnHandle", active }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("NO_DIALOG_ON_HANDLE_ACK\n"), 5000, "no dialog on handle ack");
+    },
+    async dismissDialogExternally() {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "dismissDialogExternally" }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("DISMISS_EXTERNAL_ACK\n"), 5000, "dismiss external ack");
     },
     async readSubmitted() {
       const before = stdout.length;
