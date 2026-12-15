@@ -71,5 +71,16 @@
   "closeKeyboard": "닫기",
   "spaceCount_one": "공간 {{count}}개",
   "spaceCount_other": "공간 {{count}}개",
-  "inputFailed": "입력을 전송하지 못했습니다"
+  "inputFailed": "입력을 전송하지 못했습니다",
+  "quickFill": "빠른 입력",
+  "liveScreen": "화면 보기",
+  "quickFillSubmit": "계속하기",
+  "quickFillSubmitting": "전송 중...",
+  "fieldPrefilled": "이미 입력됨 · 비워두면 유지",
+  "quickFillStayedOnForm": "페이지가 이동하지 않았습니다. 입력 내용이나 추가 인증을 확인해 주세요.",
+  "quickFillFailed": "입력 내용을 전송하지 못했습니다.",
+  "formUpdated": "양식이 변경되었습니다. 새로 확인해 주세요.",
+  "checkOnScreen": "화면에서 확인",
+  "switchForOAuthOrCaptcha": "소셜 로그인 · 인증이 필요하면 화면 보기",
+  "switchToLiveScreen": "직접 화면 조작하기"
 }

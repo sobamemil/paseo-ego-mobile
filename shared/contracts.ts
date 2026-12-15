@@ -52,6 +52,29 @@ export const EgoDialogSchema = z.object({
 });
 export type EgoDialog = z.infer<typeof EgoDialogSchema>;
 
+export const EgoFormFieldKindSchema = z.enum(["username", "email", "password", "otp", "text"]);
+export type EgoFormFieldKind = z.infer<typeof EgoFormFieldKindSchema>;
+
+export const EgoFormFieldSchema = z.object({
+  id: z.string(),
+  kind: EgoFormFieldKindSchema,
+  label: z.string(),
+  placeholder: z.string().nullable(),
+  autocomplete: z.string().nullable(),
+  hasValue: z.boolean(),
+  inputMode: z.enum(["numeric", "text"]).optional(),
+});
+export type EgoFormField = z.infer<typeof EgoFormFieldSchema>;
+
+export const EgoFormSnapshotSchema = z.object({
+  signature: z.string(),
+  isAuthForm: z.boolean(),
+  fields: z.array(EgoFormFieldSchema).max(6),
+  submitLabel: z.string().nullable(),
+  hasOAuthOrCaptcha: z.boolean(),
+});
+export type EgoFormSnapshot = z.infer<typeof EgoFormSnapshotSchema>;
+
 // ---------------------------------------------------------------------------
 // RPC contracts
 // ---------------------------------------------------------------------------
@@ -182,8 +205,42 @@ export const egoEmulationRpc = defineRpc({
     spaceId: z.number(),
     targetId: z.string().optional(),
     preset: EgoEmulationPresetSchema,
+    width: z.number().int().min(320).max(1600).optional(),
+    height: z.number().int().min(320).max(2400).optional(),
   }),
   output: z.object({ ok: z.boolean(), preset: EgoEmulationPresetSchema }),
+});
+
+export const egoFormInspectRpc = defineRpc({
+  name: "ego.form.inspect",
+  input: z.object({
+    spaceId: z.number(),
+    targetId: z.string(),
+  }),
+  output: z.object({
+    form: EgoFormSnapshotSchema.nullable(),
+  }),
+});
+
+export const egoFormSubmitRpc = defineRpc({
+  name: "ego.form.submit",
+  input: z.object({
+    spaceId: z.number(),
+    targetId: z.string(),
+    signature: z.string().min(1),
+    values: z.array(z.object({
+      id: z.string(),
+      value: z.string().max(1000),
+    })).max(6),
+    submit: z.boolean().default(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    submitted: z.boolean(),
+    form: EgoFormSnapshotSchema.nullable(),
+    url: z.string(),
+    reason: z.string().optional(),
+  }),
 });
 
 // ---------------------------------------------------------------------------
@@ -220,6 +277,7 @@ export const EgoStreamEventSchema = z.discriminatedUnion("type", [
     emulation: EgoEmulationPresetSchema.nullable(),
     controlled: z.boolean(),
     ownership: EgoOwnershipSchema.nullable(),
+    form: EgoFormSnapshotSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal("error"),

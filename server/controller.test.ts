@@ -42,6 +42,24 @@ function fakeBridge(info: WorkerInfo | Error = { port: 1, pid: 1, nodeVersion: "
       if (path === "/input/focus") return {
         ok: true, focusedInput: { editable: true, inputType: "password", placeholder: "Next" },
       };
+      if (path === "/form/inspect") return {
+        form: {
+          signature: "f1:demo",
+          isAuthForm: true,
+          fields: [
+            { id: "ego-field-0", kind: "username", label: "Username", placeholder: null, autocomplete: "username", hasValue: false },
+            { id: "ego-field-1", kind: "password", label: "Password", placeholder: null, autocomplete: "current-password", hasValue: false },
+          ],
+          submitLabel: "Sign in",
+          hasOAuthOrCaptcha: false,
+        },
+      };
+      if (path === "/form/submit") return {
+        ok: true,
+        submitted: true,
+        form: null,
+        url: "https://a.test/home",
+      };
       if (path === "/spaces") {
         return {
           spaces: [
@@ -323,4 +341,88 @@ test("keyPress Tab still returns ok: true when /input/focus fails", async () => 
     spaceId: 1, targetId: "t1", event: { kind: "keyPress", key: "Tab" },
   });
   assert.deepEqual(result, { ok: true, reason: null });
+});
+
+test("emulation forwards dynamic mobile width and height and omits them for desktop", async () => {
+  const fake = fakeBridge();
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  await controller.emulation({ spaceId: 1, targetId: "t1", preset: "mobile", width: 393, height: 610 });
+  const mobileCall = fake.calls.find((call) => call.path.startsWith("/emulation?"));
+  assert.ok(mobileCall);
+  assert.match(mobileCall.path, /preset=mobile/);
+  assert.match(mobileCall.path, /width=393/);
+  assert.match(mobileCall.path, /height=610/);
+
+  await controller.emulation({ spaceId: 1, targetId: "t1", preset: "desktop", width: 393, height: 610 });
+  const desktopCall = fake.calls.at(-1);
+  assert.ok(desktopCall);
+  assert.match(desktopCall.path, /preset=desktop/);
+  assert.equal(desktopCall.path.includes("width="), false);
+});
+
+test("inspectForm and submitForm enforce control lease and never leak values in errors", async () => {
+  const fake = fakeBridge();
+  const controller = controllerWith(fake.bridge);
+
+  const inspected = await controller.inspectForm({ spaceId: 1, targetId: "t1" });
+  assert.equal(inspected.form?.signature, "f1:demo");
+  assert.equal(inspected.form?.fields.length, 2);
+
+  const emptyTarget = await controller.inspectForm({ spaceId: 1, targetId: "" });
+  assert.equal(emptyTarget.form, null);
+
+  // submitForm requires a control lease before forwarding credentials.
+  const unowned = await controller.submitForm({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:demo",
+    values: [{ id: "ego-field-1", value: "top-secret-password" }],
+  });
+  assert.equal(unowned.ok, false);
+  assert.equal(unowned.reason, "control lease required");
+
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const missingSigBefore = fake.calls.length;
+  const missingSig = await controller.submitForm({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "   ",
+    values: [{ id: "ego-field-1", value: "top-secret-password" }],
+  });
+  assert.equal(missingSig.ok, false);
+  assert.equal(missingSig.reason, "signature required");
+  assert.equal(fake.calls.length, missingSigBefore, "never forwards blank signature to worker");
+
+  const ok = await controller.submitForm({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:demo",
+    values: [{ id: "ego-field-1", value: "top-secret-password" }],
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.submitted, true);
+  assert.equal(ok.url, "https://a.test/home");
+
+  // Even if the bridge rejects with a message containing a secret value,
+  // submitForm returns a sanitized failure with zero leakage.
+  const request = fake.bridge.request;
+  const leakedSecret = "SUPER_SECRET_PASSWORD_98765";
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/form/submit") {
+      throw new Error("bridge exploded with " + leakedSecret);
+    }
+    return request(method, path, body);
+  };
+  const failed = await controller.submitForm({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:demo",
+    values: [{ id: "ego-field-1", value: leakedSecret }],
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.submitted, false);
+  assert.equal(failed.reason, "form_submit_failed");
+  assert.equal(JSON.stringify(failed).includes(leakedSecret), false);
 });

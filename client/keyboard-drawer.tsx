@@ -26,13 +26,18 @@ export function KeyboardDrawer({ theme, state, setState, disabled, onInput, onCl
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const input = useRef<TextInput>(null);
+  const previousField = useRef(state.field);
   const [sending, setSending] = useState(false);
   const { text, field, masked } = state;
   const canSend = !disabled && !!text && !sending;
   const hint = field?.placeholder || t("typeText");
 
   useLayoutEffect(() => {
-    if (field?.editable && !disabled) input.current?.focus();
+    const fieldChanged = previousField.current !== field;
+    previousField.current = field;
+    if (fieldChanged && field?.editable && !disabled && !input.current?.isFocused?.()) {
+      input.current?.focus();
+    }
   }, [field, disabled]);
 
   async function send() {

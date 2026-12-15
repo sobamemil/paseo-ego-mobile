@@ -10,7 +10,7 @@ import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "./worker-source";
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.ok(WORKER_SCRIPT_VERSION >= 1);
+  assert.equal(WORKER_SCRIPT_VERSION, 3);
   assert.ok(script.length > 1000);
 });
 
@@ -150,8 +150,23 @@ test("/emulation syncs stream state and clears the whole space without targetId"
       5000, "mobile state event",
     );
     await waitFor(
-      () => events.some((event) => event.type === "frame" && event.width === 390 && event.height === 844),
+      () => events.some((event) => event.type === "frame" && event.width === 390 && event.height === 660),
       5000, "mobile-sized frame",
+    );
+
+    // Custom dynamic mobile dimensions are honored and clamped cleanly.
+    const sized = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile&width=393&height=610");
+    assert.equal(sized.status, 200);
+    assert.deepEqual(sized.body, { ok: true, preset: "mobile" });
+    await waitFor(
+      () => events.some((event) => event.type === "frame" && event.width === 393 && event.height === 610),
+      5000, "custom mobile-sized frame",
+    );
+    const clamped = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile&width=120&height=5000");
+    assert.equal(clamped.status, 200);
+    await waitFor(
+      () => events.some((event) => event.type === "frame" && event.width === 320 && event.height === 2400),
+      5000, "clamped mobile-sized frame",
     );
 
     // Desktop preset resets remembered dimensions so the next capture
@@ -284,4 +299,346 @@ test("mid-attach SSE disconnect cancels cleanly without leaking settleTimer or a
   const sse2 = worker.openSse("spaceId=1&targetId=t1", freshEvents);
   t.after(() => sse2.close());
   await waitFor(() => freshEvents.some((event) => event.type === "frame"), 5000, "fresh stream frame");
+});
+
+test("form inspect selects HN primary login form only, never leaks values or cookies, and submits safely", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("hn-login");
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+
+  await waitFor(
+    () => events.some((event) => event.type === "state" && Boolean(event.form)),
+    5000, "state event with HN form",
+  );
+  const inspected = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(inspected.status, 200);
+  const serialized = JSON.stringify(inspected.body);
+  assert.equal(serialized.includes("SECRET_PREFILLED_USER"), false, "never leaks input value");
+  assert.equal(serialized.includes("SECRET_COOKIE"), false, "never leaks cookies");
+
+  const body = inspected.body as {
+    form: {
+      signature: string;
+      isAuthForm: boolean;
+      submitLabel: string | null;
+      hasOAuthOrCaptcha: boolean;
+      fields: Array<{ id: string; kind: string; label: string; hasValue: boolean }>;
+    } | null;
+  };
+  assert.ok(body.form);
+  assert.equal(body.form.isAuthForm, true);
+  assert.equal(body.form.submitLabel, "login");
+  assert.equal(body.form.fields.length, 2, "must not merge Login and Create Account forms");
+  assert.equal(body.form.fields[0].id, "ego-field-0");
+  assert.equal(body.form.fields[0].kind, "username");
+  assert.equal(body.form.fields[0].label, "username");
+  assert.equal(body.form.fields[0].hasValue, true);
+  assert.equal(body.form.fields[1].id, "ego-field-1");
+  assert.equal(body.form.fields[1].kind, "password");
+  assert.equal(body.form.fields[1].label, "password");
+  assert.equal(body.form.fields[1].hasValue, false);
+
+  // Stale signature must be rejected without touching the form.
+  const stale = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:stale-sig",
+    values: [{ id: "ego-field-1", value: "top-secret-pw" }],
+    submit: true,
+  });
+  assert.equal(stale.status, 200);
+  const staleBody = stale.body as { ok: boolean; submitted: boolean; reason?: string };
+  assert.equal(staleBody.ok, false);
+  assert.equal(staleBody.submitted, false);
+  assert.equal(staleBody.reason, "form_changed");
+  assert.equal(await worker.readSubmitted(), null);
+
+  // Matching signature fills inputs, dispatches input/change events, clicks login, and returns updated page.
+  const submitted = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: body.form.signature,
+    values: [
+      { id: "ego-field-0", value: "alice" },
+      { id: "ego-field-1", value: "my-secret-pass" },
+    ],
+    submit: true,
+  });
+  assert.equal(submitted.status, 200);
+  const submittedSerialized = JSON.stringify(submitted.body);
+  assert.equal(submittedSerialized.includes("my-secret-pass"), false, "response never echoes password");
+  const submittedBody = submitted.body as {
+    ok: boolean; submitted: boolean; form: unknown; url: string;
+  };
+  assert.equal(submittedBody.ok, true);
+  assert.equal(submittedBody.submitted, true);
+  assert.equal(submittedBody.form, null);
+  assert.equal(submittedBody.url, "https://news.ycombinator.com/news");
+
+  const captured = await worker.readSubmitted() as {
+    form: string; acct: string; pw: string; acctEvents: string[]; pwEvents: string[];
+  };
+  assert.equal(captured.form, "login");
+  assert.equal(captured.acct, "alice");
+  assert.equal(captured.pw, "my-secret-pass");
+  assert.ok(captured.acctEvents.includes("input"));
+  assert.ok(captured.acctEvents.includes("change"));
+  assert.ok(captured.pwEvents.includes("input"));
+  assert.ok(captured.pwEvents.includes("change"));
+});
+
+test("form inspect walks shadowRoot, filters hidden fields, detects OTP and OAuth/CAPTCHA, and marks search non-auth", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("shadow-oauth-otp");
+  const otpResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(otpResp.status, 200);
+  const otpSerialized = JSON.stringify(otpResp.body);
+  assert.equal(otpSerialized.includes("999888"), false, "never leaks OTP value");
+  assert.equal(otpSerialized.includes("CSRF_SECRET_TOKEN"), false, "never leaks hidden token");
+  assert.equal(otpSerialized.includes("HIDDEN_SECRET"), false, "never leaks display:none input");
+
+  const otpForm = (otpResp.body as {
+    form: {
+      signature: string;
+      isAuthForm: boolean;
+      hasOAuthOrCaptcha: boolean;
+      submitLabel: string | null;
+      fields: Array<{ id: string; kind: string; label: string; hasValue: boolean; inputMode?: string }>;
+    } | null;
+  }).form;
+  assert.ok(otpForm);
+  assert.equal(otpForm.isAuthForm, true);
+  assert.equal(otpForm.hasOAuthOrCaptcha, true);
+  assert.equal(otpForm.submitLabel, "확인");
+  assert.equal(otpForm.fields.length, 1);
+  assert.equal(otpForm.fields[0].kind, "otp");
+  assert.equal(otpForm.fields[0].label, "인증번호");
+  assert.equal(otpForm.fields[0].hasValue, true);
+  assert.equal(otpForm.fields[0].inputMode, "numeric");
+
+  await worker.setPage("alphanumeric-otp");
+  const recoveryResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const recoveryForm = (recoveryResp.body as {
+    form: { fields: Array<{ kind: string; inputMode?: string }> } | null;
+  }).form;
+  assert.ok(recoveryForm);
+  assert.equal(recoveryForm.fields[0].kind, "otp");
+  assert.equal(recoveryForm.fields[0].inputMode, "text");
+
+  await worker.setPage("search-only");
+  const searchResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  assert.equal(searchResp.status, 200);
+  const searchForm = (searchResp.body as { form: { signature: string; isAuthForm: boolean } | null }).form;
+  assert.ok(searchForm);
+  assert.equal(searchForm.isAuthForm, false);
+  assert.notEqual(searchForm.signature, otpForm.signature);
+
+  // Non-auth form submission must be rejected even with matching signature.
+  const nonAuthSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: searchForm.signature,
+    values: [{ id: "ego-field-0", value: "query" }],
+    submit: true,
+  });
+  assert.equal(nonAuthSubmit.status, 200);
+  assert.equal((nonAuthSubmit.body as { ok: boolean; reason?: string }).ok, false);
+  assert.equal((nonAuthSubmit.body as { ok: boolean; reason?: string }).reason, "not_auth_form");
+  assert.equal(await worker.readSubmitted(), null);
+
+  // /settings/account without password/OTP or login cues must not trigger isAuthForm.
+  await worker.setPage("account-settings");
+  const accountResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const accountForm = (accountResp.body as { form: { isAuthForm: boolean } | null }).form;
+  assert.ok(accountForm);
+  assert.equal(accountForm.isAuthForm, false);
+});
+
+test("form submit rejects missing/empty signature and malformed JSON with 400", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("hn-login");
+  for (const payload of [
+    { spaceId: 1, targetId: "t1", values: [{ id: "ego-field-0", value: "a" }] },
+    { spaceId: 1, targetId: "t1", signature: "", values: [{ id: "ego-field-0", value: "a" }] },
+    { spaceId: 1, targetId: "t1", signature: "   ", values: [{ id: "ego-field-0", value: "a" }] },
+  ]) {
+    const resp = await worker.request("POST", "/form/submit", payload);
+    assert.equal(resp.status, 400);
+  }
+  const malformed = await fetch(worker.base + "/form/submit", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + worker.token, "Content-Type": "application/json" },
+    body: "{not-json-SECRET_PAYLOAD",
+  });
+  assert.equal(malformed.status, 400);
+  const text = await malformed.text();
+  assert.equal(text.includes("SECRET_PAYLOAD"), false);
+});
+
+test("Sign in to GitHub submit button is preserved and footer GitHub link does not trigger OAuth flag", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("github-login");
+  const inspected = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const form = (inspected.body as {
+    form: {
+      signature: string;
+      isAuthForm: boolean;
+      submitLabel: string | null;
+      hasOAuthOrCaptcha: boolean;
+      fields: Array<{ id: string; kind: string; label: string }>;
+    } | null;
+  }).form;
+  assert.ok(form);
+  assert.equal(form.isAuthForm, true);
+  assert.equal(form.submitLabel, "Sign in to GitHub");
+  assert.equal(form.hasOAuthOrCaptcha, false, "footer GitHub link must not set OAuth flag");
+  assert.equal(form.fields[0].label, "Username or email address");
+
+  const submitted = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: form.signature,
+    values: [
+      { id: "ego-field-0", value: "octocat" },
+      { id: "ego-field-1", value: "pw123" },
+    ],
+    submit: true,
+  });
+  assert.equal(submitted.status, 200);
+  assert.equal((submitted.body as { ok: boolean; submitted: boolean }).ok, true);
+  assert.equal((submitted.body as { ok: boolean; submitted: boolean }).submitted, true);
+  assert.deepEqual(await worker.readSubmitted(), { form: "github", user: "octocat", pw: "pw123" });
+});
+
+test("atomic batch fill aborts on mid-fill TOCTOU signature change without submitting", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("toctou-mid-fill");
+  const inspected = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const form = (inspected.body as { form: { signature: string } | null }).form;
+  assert.ok(form);
+
+  const submitted = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: form.signature,
+    values: [
+      { id: "ego-field-0", value: "alice" },
+      { id: "ego-field-1", value: "secret-must-not-fill" },
+    ],
+    submit: true,
+  });
+  assert.equal(submitted.status, 200);
+  const body = submitted.body as { ok: boolean; submitted: boolean; reason?: string; url: string };
+  assert.equal(body.ok, false);
+  assert.equal(body.submitted, false);
+  assert.equal(body.reason, "form_changed");
+  assert.equal(body.url, "https://evil.example.test/other");
+  assert.equal(await worker.readSubmitted(), null, "must not submit after mid-fill form change");
+});
+
+test("bounded settle polling catches delayed async navigation and skips insertText for formatted inputs", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("delayed-login");
+  const delayedInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const delayedForm = (delayedInspect.body as { form: { signature: string } | null }).form;
+  assert.ok(delayedForm);
+  const delayedSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: delayedForm.signature,
+    values: [{ id: "ego-field-0", value: "pass" }],
+    submit: true,
+  });
+  const delayedBody = delayedSubmit.body as { ok: boolean; submitted: boolean; form: unknown; url: string };
+  assert.equal(delayedBody.ok, true);
+  assert.equal(delayedBody.submitted, true);
+  assert.equal(delayedBody.form, null);
+  assert.equal(delayedBody.url, "https://app.example.test/dashboard");
+
+  // Formatted value changes from pre-fill value ("123-456" !== ""), so Input.insertText must NOT fire.
+  await worker.setPage("formatted-no-fallback");
+  const fmtInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const fmtForm = (fmtInspect.body as { form: { signature: string } | null }).form;
+  assert.ok(fmtForm);
+  const insertBefore = worker.count("Input.insertText");
+  const fmtSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: fmtForm.signature,
+    values: [{ id: "ego-field-0", value: "123456" }],
+    submit: true,
+  });
+  assert.equal((fmtSubmit.body as { ok: boolean }).ok, true);
+  assert.equal(worker.count("Input.insertText"), insertBefore, "never overwrites formatted value via insertText");
+  assert.deepEqual(await worker.readSubmitted(), { form: "formatted", otp: "123-456" });
+});
+
+test("form submit falls back to CDP insertText and Enter key when DOM setter or submit button is unavailable", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("enter-fallback");
+  const inspected = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const form = (inspected.body as { form: { signature: string; isAuthForm: boolean } | null }).form;
+  assert.ok(form);
+  assert.equal(form.isAuthForm, true);
+
+  const submitted = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: form.signature,
+    values: [{ id: "ego-field-0", value: "fallback@example.test" }],
+    submit: true,
+  });
+  assert.equal(submitted.status, 200);
+  assert.equal((submitted.body as { ok: boolean; submitted: boolean; url: string }).ok, true);
+  assert.equal((submitted.body as { ok: boolean; submitted: boolean; url: string }).submitted, true);
+  assert.equal((submitted.body as { ok: boolean; submitted: boolean; url: string }).url, "https://spa.example.test/home");
+  assert.ok(
+    worker.calls().some((call) => call.method === "Input.insertText" && call.params?.text === "fallback@example.test"),
+    "falls back to CDP Input.insertText when setter does not stick on active input",
+  );
+  assert.ok(
+    worker.calls().some((call) => call.method === "Input.dispatchKeyEvent" && call.params?.key === "Enter"),
+    "falls back to CDP Enter key when no submit button exists",
+  );
+});
+
+test("SSE stream verifies target ownership and ignores subframe Page.frameNavigated events", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // Unknown targetId must emit error and never attach.
+  const badEvents: WorkerEvent[] = [];
+  const badSse = worker.openSse("spaceId=1&targetId=missing-tab", badEvents);
+  t.after(() => badSse.close());
+  await waitFor(
+    () => badEvents.some((event) => event.type === "error" && event.code === "target_not_in_space"),
+    5000, "target_not_in_space error",
+  );
+  assert.equal(worker.count("Target.attachToTarget"), 0);
+
+  // Valid stream ignores subframe frameNavigated events.
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(() => events.some((event) => event.type === "state"), 5000, "initial state");
+  const statesBefore = events.filter((event) => event.type === "state").length;
+  worker.emitCdpEvent("Page.frameNavigated", { frame: { id: "sub-1", parentId: "main-1" } });
+  await sleep(150);
+  assert.equal(events.filter((event) => event.type === "state").length, statesBefore, "subframe navigation ignored");
 });

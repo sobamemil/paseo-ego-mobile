@@ -1,6 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   egoEmulationRpc,
+  egoFormInspectRpc,
+  egoFormSubmitRpc,
   egoInputRpc,
   egoNavigateRpc,
   egoSpaceCloseRpc,
@@ -96,6 +98,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(egoNavigateRpc, (input) => controller.navigate(input));
   server.handle(egoInputRpc, (input) => controller.input(input));
   server.handle(egoEmulationRpc, (input) => controller.emulation(input));
+  server.handle(egoFormInspectRpc, (input) => controller.inspectForm(input));
+  server.handle(egoFormSubmitRpc, (input) => controller.submitForm(input));
 
   server.handle(egoStreamSubscription, (input, context) => {
     let closed = false;

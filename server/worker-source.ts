@@ -1,4 +1,5 @@
 import { cdpSource, targetRoutes } from "./worker-targets";
+import { formHelpersSource, formRoutes } from "./worker-form";
 import { spaceRoutes } from "./worker-spaces";
 import { streamSource } from "./worker-stream";
 /**
@@ -9,7 +10,7 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 2;
+export const WORKER_SCRIPT_VERSION = 3;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
@@ -144,6 +145,7 @@ ${cdpSource}
     };
   }
 
+${formHelpersSource}
 ${streamSource}
   // --- HTTP surface ---------------------------------------------------------
   function sendJson(res, status, value) {
@@ -241,6 +243,7 @@ ${spaceRoutes}
         sendJson(res, outcome.status, outcome.body);
         return;
       }
+${formRoutes}
 ${targetRoutes}
       sendJson(res, 404, { error: "not found" });
     } catch (err) {

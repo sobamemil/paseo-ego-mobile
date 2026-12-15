@@ -71,5 +71,16 @@
   "closeKeyboard": "Close",
   "spaceCount_one": "{{count}} space",
   "spaceCount_other": "{{count}} spaces",
-  "inputFailed": "Could not send input"
+  "inputFailed": "Could not send input",
+  "quickFill": "Quick Fill",
+  "liveScreen": "Live Screen",
+  "quickFillSubmit": "Continue",
+  "quickFillSubmitting": "Submitting...",
+  "fieldPrefilled": "Pre-filled · leave blank to keep",
+  "quickFillStayedOnForm": "Still on this form. Check your details or view the screen.",
+  "quickFillFailed": "Could not submit the form.",
+  "formUpdated": "The form changed. Please check the updated fields.",
+  "checkOnScreen": "Check on screen",
+  "switchForOAuthOrCaptcha": "Need social sign-in or CAPTCHA? View screen",
+  "switchToLiveScreen": "Interact with screen directly"
 }

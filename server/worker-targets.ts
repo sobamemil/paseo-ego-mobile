@@ -49,6 +49,12 @@ export const targetRoutes = String.raw`
           sendJson(res, 200, { ok: true, preset: "desktop" });
           return;
         }
+        const rawWidth = Number(url.searchParams.get("width"));
+        const rawHeight = Number(url.searchParams.get("height"));
+        const mobileWidth = Number.isFinite(rawWidth) && rawWidth > 0
+          ? Math.min(1600, Math.max(320, Math.round(rawWidth))) : 390;
+        const mobileHeight = Number.isFinite(rawHeight) && rawHeight > 0
+          ? Math.min(2400, Math.max(320, Math.round(rawHeight))) : 660;
         const key = spaceId + ":" + targetId;
         const outcome = await withSpace(spaceId, async () => {
           const sessionId = await resolveTargetSessionUnlocked(spaceId, targetId);
@@ -57,14 +63,14 @@ export const targetRoutes = String.raw`
           }
           if (preset === "mobile") {
             await sendCDP(spaceId, "Emulation.setDeviceMetricsOverride", {
-              width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+              width: mobileWidth, height: mobileHeight, deviceScaleFactor: 2, mobile: true,
             }, sessionId);
             activeEmulations.set(key, { spaceId, targetId, sessionId, preset: "mobile" });
             const stream = streams.get(key);
             if (stream) {
               stream.emulation = "mobile";
-              stream.lastWidth = 390;
-              stream.lastHeight = 844;
+              stream.lastWidth = mobileWidth;
+              stream.lastHeight = mobileHeight;
               stream.sendState();
               stream.capture();
             }

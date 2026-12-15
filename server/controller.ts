@@ -1,8 +1,10 @@
 import type { EgoMobileSettings } from "../shared/settings";
 import { z } from "zod";
 import {
-  egoSpaceCreateRpc, egoSpaceControlRpc, egoSpaceCloseRpc, egoTabsListRpc, normalizeNavigationUrl,
-  SpaceListSchema, type EgoStreamEvent, type EgoEmulationPreset, type EgoOwnership, type EgoTab, type EgoTaskSpace,
+  egoFormInspectRpc, egoFormSubmitRpc, egoSpaceCreateRpc, egoSpaceControlRpc, egoSpaceCloseRpc,
+  egoTabsListRpc, normalizeNavigationUrl, SpaceListSchema,
+  type EgoEmulationPreset, type EgoFormSnapshot, type EgoOwnership, type EgoStreamEvent,
+  type EgoTab, type EgoTaskSpace,
 } from "../shared/contracts";
 import { dispatchInput, type InputRequest, type InputResult } from "./controller-input";
 import { createStreamRooms } from "./stream-rooms";
@@ -48,7 +50,24 @@ export interface EgoController {
   input(input: InputRequest): Promise<InputResult>;
   emulation(input: {
     spaceId: number; targetId?: string; preset: EgoEmulationPreset;
+    width?: number; height?: number;
   }): Promise<{ ok: boolean; preset: EgoEmulationPreset }>;
+  inspectForm(input: {
+    spaceId: number; targetId: string;
+  }): Promise<{ form: EgoFormSnapshot | null }>;
+  submitForm(input: {
+    spaceId: number;
+    targetId: string;
+    signature: string;
+    values: Array<{ id: string; value: string }>;
+    submit?: boolean;
+  }): Promise<{
+    ok: boolean;
+    submitted: boolean;
+    form: EgoFormSnapshot | null;
+    url: string;
+    reason?: string;
+  }>;
   openStream(input: {
     spaceId: number; targetId: string; quality: "low" | "medium" | "high";
     maxWidth?: number; maxHeight?: number;
@@ -266,12 +285,65 @@ export function createController(deps: ControllerDeps): EgoController {
 
     async emulation(input) {
       const entry = controlled.get(input.spaceId);
-      if (entry) entry.emulationPreset = input.preset;
-      const targetQuery = input.targetId ? "&targetId=" + encodeURIComponent(input.targetId) : "";
-      await deps.bridge.request(
-        "GET", "/emulation?spaceId=" + input.spaceId + targetQuery + "&preset=" + input.preset,
-      );
+      if (entry) {
+        entry.emulationPreset = input.preset;
+      }
+      const query = new URLSearchParams({
+        spaceId: String(input.spaceId),
+        preset: input.preset,
+      });
+      if (input.targetId) {
+        query.set("targetId", input.targetId);
+      }
+      if (input.preset === "mobile" && input.width !== undefined && input.height !== undefined) {
+        query.set("width", String(input.width));
+        query.set("height", String(input.height));
+      }
+      await deps.bridge.request("GET", "/emulation?" + query.toString());
       return { ok: true, preset: input.preset };
+    },
+
+    async inspectForm(input) {
+      if (!input.targetId) {
+        return { form: null };
+      }
+      const raw = await deps.bridge.request("POST", "/form/inspect", {
+        spaceId: input.spaceId,
+        targetId: input.targetId,
+      }).catch(() => null);
+      if (raw === null) {
+        return { form: null };
+      }
+      const parsed = egoFormInspectRpc.output.safeParse(raw);
+      return parsed.success ? parsed.data : { form: null };
+    },
+
+    async submitForm(input) {
+      if (!controlled.has(input.spaceId)) {
+        return { ok: false, submitted: false, form: null, url: "", reason: "control lease required" };
+      }
+      if (!input.targetId) {
+        return { ok: false, submitted: false, form: null, url: "", reason: "targetId required" };
+      }
+      if (!input.signature.trim()) {
+        return { ok: false, submitted: false, form: null, url: "", reason: "signature required" };
+      }
+      const raw = await deps.bridge.request("POST", "/form/submit", {
+        spaceId: input.spaceId,
+        targetId: input.targetId,
+        signature: input.signature,
+        values: input.values,
+        submit: input.submit ?? true,
+      }).catch(() => null);
+      if (raw === null) {
+        // Never surface bridge error details that might contain request context.
+        return { ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed" };
+      }
+      const parsed = egoFormSubmitRpc.output.safeParse(raw);
+      if (!parsed.success) {
+        return { ok: false, submitted: false, form: null, url: "", reason: "invalid_form_response" };
+      }
+      return parsed.data;
     },
 
     openStream: rooms.openStream,

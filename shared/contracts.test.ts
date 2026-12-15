@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  EgoFormFieldKindSchema,
+  EgoFormSnapshotSchema,
   EgoInputEventSchema,
   EgoStreamEventSchema,
   EgoSummaryEventSchema,
   EgoTaskSpaceSchema,
+  egoEmulationRpc,
+  egoFormInspectRpc,
+  egoFormSubmitRpc,
   egoNavigateRpc,
   normalizeNavigationUrl,
 } from "./contracts";
@@ -150,6 +155,127 @@ test("stream and summary events parse their documented shapes", () => {
   assert.equal(summaryWithSpaces.spaces.length, 2);
   assert.equal(
     EgoStreamEventSchema.safeParse({ type: "frame", sequence: 1 }).success,
+    false,
+  );
+});
+
+test("form snapshot and form RPC schemas enforce kinds, field caps, and value bounds", () => {
+  for (const kind of ["username", "email", "password", "otp", "text"] as const) {
+    assert.equal(EgoFormFieldKindSchema.safeParse(kind).success, true);
+  }
+  assert.equal(EgoFormFieldKindSchema.safeParse("credit-card").success, false);
+
+  const validField = {
+    id: "ego-field-0",
+    kind: "otp" as const,
+    label: "Verification code",
+    placeholder: null,
+    autocomplete: "one-time-code",
+    hasValue: false,
+    inputMode: "numeric" as const,
+  };
+  const validSnapshot = {
+    signature: "f1:abc",
+    isAuthForm: true,
+    fields: [validField],
+    submitLabel: "Sign in",
+    hasOAuthOrCaptcha: true,
+  };
+  assert.equal(EgoFormSnapshotSchema.safeParse(validSnapshot).success, true);
+  assert.equal(
+    EgoFormSnapshotSchema.safeParse({
+      ...validSnapshot,
+      fields: Array.from({ length: 7 }, (_, index) => ({ ...validField, id: "ego-field-" + index })),
+    }).success,
+    false,
+  );
+
+  const stateWithForm = EgoStreamEventSchema.parse({
+    type: "state",
+    url: "https://news.ycombinator.com/login",
+    title: "Login",
+    canGoBack: false,
+    canGoForward: false,
+    tabs: [],
+    activeTargetId: "t1",
+    dialog: null,
+    emulation: "mobile",
+    controlled: true,
+    ownership: "user",
+    form: validSnapshot,
+  });
+  assert.equal(stateWithForm.type, "state");
+  assert.equal(stateWithForm.form?.signature, "f1:abc");
+  assert.equal(stateWithForm.form?.fields[0].inputMode, "numeric");
+
+  assert.equal(egoFormInspectRpc.input.safeParse({ spaceId: 1, targetId: "t1" }).success, true);
+  assert.equal(egoFormInspectRpc.output.safeParse({ form: null }).success, true);
+
+  const submitParsed = egoFormSubmitRpc.input.parse({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:abc",
+    values: [{ id: "ego-field-0", value: "demo" }],
+  });
+  assert.equal(submitParsed.submit, true);
+  assert.equal(
+    egoFormSubmitRpc.input.safeParse({
+      spaceId: 1,
+      targetId: "t1",
+      values: [{ id: "ego-field-0", value: "demo" }],
+    }).success,
+    false,
+    "signature is required",
+  );
+  assert.equal(
+    egoFormSubmitRpc.input.safeParse({
+      spaceId: 1,
+      targetId: "t1",
+      signature: "",
+      values: [{ id: "ego-field-0", value: "demo" }],
+    }).success,
+    false,
+    "empty signature is rejected",
+  );
+  assert.equal(
+    egoFormSubmitRpc.input.safeParse({
+      spaceId: 1,
+      targetId: "t1",
+      signature: "f1:abc",
+      values: [{ id: "ego-field-0", value: "x".repeat(1001) }],
+    }).success,
+    false,
+  );
+  assert.equal(
+    egoFormSubmitRpc.input.safeParse({
+      spaceId: 1,
+      targetId: "t1",
+      signature: "f1:abc",
+      values: Array.from({ length: 7 }, (_, index) => ({ id: "ego-field-" + index, value: "v" })),
+    }).success,
+    false,
+  );
+});
+
+test("emulation input validates optional mobile width and height bounds", () => {
+  assert.equal(
+    egoEmulationRpc.input.safeParse({ spaceId: 1, targetId: "t1", preset: "mobile", width: 393, height: 610 }).success,
+    true,
+  );
+  assert.equal(
+    egoEmulationRpc.input.safeParse({ spaceId: 1, targetId: "t1", preset: "mobile", width: 319, height: 610 }).success,
+    false,
+  );
+  assert.equal(
+    egoEmulationRpc.input.safeParse({ spaceId: 1, targetId: "t1", preset: "mobile", width: 1601, height: 610 }).success,
+    false,
+  );
+  assert.equal(
+    egoEmulationRpc.input.safeParse({ spaceId: 1, targetId: "t1", preset: "mobile", width: 390, height: 319 }).success,
+    false,
+  );
+  assert.equal(
+    egoEmulationRpc.input.safeParse({ spaceId: 1, targetId: "t1", preset: "mobile", width: 390, height: 2401 }).success,
     false,
   );
 });

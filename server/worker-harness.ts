@@ -39,6 +39,9 @@ interface FakeWorker {
   calls(): CdpCall[];
   count(method: string): number;
   emitFrame(data: string, metadata?: Record<string, unknown>): void;
+  emitCdpEvent(method: string, params?: Record<string, unknown>): void;
+  setPage(scenario: string): Promise<void>;
+  readSubmitted(): Promise<unknown>;
   hold(method: string): Promise<void>;
   release(method: string): Promise<void>;
   request(method: "GET" | "POST", path: string, data?: unknown): Promise<{ status: number; body: unknown }>;
@@ -71,6 +74,378 @@ let focused = null;
 let blocked = null;
 const heldMethods = new Set();
 const heldResponses = new Map();
+let pageState = {
+  location: { href: "https://example.test/", origin: "https://example.test", pathname: "/" },
+  title: "Tab",
+  cookie: "session=SECRET_COOKIE_DO_NOT_LEAK",
+  body: { tagName: "BODY", children: [] },
+  activeElement: null,
+  lastSubmission: null,
+};
+class FakeHTMLInputElement {}
+Object.defineProperty(FakeHTMLInputElement.prototype, "value", {
+  get() { return this._value ?? ""; },
+  set(next) {
+    if (this._ignoreValueSet) return;
+    if (typeof this._formatValue === "function") {
+      this._value = this._formatValue(String(next));
+      return;
+    }
+    this._value = String(next);
+  },
+  configurable: true,
+});
+class FakeEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.bubbles = Boolean(init.bubbles);
+    this.composed = Boolean(init.composed);
+  }
+}
+class FakeInputEvent extends FakeEvent {
+  constructor(type, init = {}) {
+    super(type, init);
+    this.inputType = init.inputType || "";
+    this.data = init.data ?? null;
+  }
+}
+function findElementById(root, id) {
+  if (!root || !id) return null;
+  for (const child of root.children || []) {
+    if (child.id === id) return child;
+    const inShadow = child.shadowRoot ? findElementById(child.shadowRoot, id) : null;
+    if (inShadow) return inShadow;
+    const nested = findElementById(child, id);
+    if (nested) return nested;
+  }
+  return null;
+}
+function makeEl(tagName, props = {}, children = []) {
+  const upperTag = tagName.toUpperCase();
+  const attrs = { ...(props.attrs || {}) };
+  const el = upperTag === "INPUT" ? new FakeHTMLInputElement() : {};
+  Object.assign(el, {
+    tagName: upperTag,
+    id: props.id || "",
+    name: props.name || "",
+    type: props.type || "",
+    placeholder: props.placeholder || "",
+    disabled: Boolean(props.disabled),
+    readOnly: Boolean(props.readOnly),
+    hidden: Boolean(props.hidden),
+    className: props.className || "",
+    htmlFor: props.htmlFor || "",
+    textContent: props.textContent || "",
+    innerText: props.innerText || props.textContent || "",
+    style: props.style || { display: "block", visibility: "visible" },
+    rect: props.rect || { width: 200, height: 32 },
+    shadowRoot: props.shadowRoot || null,
+    parentElement: null,
+    previousElementSibling: null,
+    form: null,
+    children: [],
+    events: [],
+    clicked: false,
+    _value: props.value || "",
+    _ignoreValueSet: Boolean(props.ignoreValueSet),
+    _formatValue: props.formatValue || null,
+    getAttribute(key) {
+      if (key in attrs) return attrs[key];
+      if (key === "name" && el.name) return el.name;
+      if (key === "type" && el.type) return el.type;
+      if (key === "placeholder" && el.placeholder) return el.placeholder;
+      if (key === "for" && el.htmlFor) return el.htmlFor;
+      if (key === "value" && props.attrValue !== undefined) return props.attrValue;
+      return null;
+    },
+    getBoundingClientRect() { return el.rect; },
+    focus() {
+      el.focused = true;
+      pageState.activeElement = el;
+    },
+    select() { el.selected = true; },
+    click() {
+      el.clicked = true;
+      if (typeof props.onClick === "function") props.onClick(el);
+    },
+    dispatchEvent(event) {
+      const eventType = event && event.type ? event.type : "event";
+      el.events.push(eventType);
+      if (typeof props.onDispatch === "function") props.onDispatch(eventType, el);
+      return true;
+    },
+  });
+  if (upperTag !== "INPUT") {
+    el.value = props.value || "";
+  }
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    child.parentElement = el;
+    child.previousElementSibling = i > 0 ? children[i - 1] : null;
+    el.children.push(child);
+  }
+  if (el.tagName === "FORM") {
+    const markForm = (node) => {
+      for (const ch of node.children || []) {
+        ch.form = el;
+        markForm(ch);
+      }
+    };
+    markForm(el);
+  }
+  return el;
+}
+function loadScenario(name) {
+  pageState.lastSubmission = null;
+  pageState.activeElement = null;
+  if (name === "hn-login") {
+    const acct1 = makeEl("input", { type: "text", name: "acct", value: "SECRET_PREFILLED_USER" });
+    const pw1 = makeEl("input", { type: "password", name: "pw", value: "" });
+    const submit1 = makeEl("input", {
+      type: "submit", attrValue: "login", value: "login",
+      onClick() {
+        pageState.lastSubmission = {
+          form: "login",
+          acct: acct1.value,
+          pw: pw1.value,
+          acctEvents: acct1.events,
+          pwEvents: pw1.events,
+        };
+        pageState.location = {
+          href: "https://news.ycombinator.com/news",
+          origin: "https://news.ycombinator.com",
+          pathname: "/news",
+        };
+        pageState.title = "Hacker News";
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    const loginForm = makeEl("form", { attrs: { action: "login" } }, [
+      makeEl("input", { type: "hidden", name: "goto", value: "news" }),
+      makeEl("table", {}, [
+        makeEl("tr", {}, [makeEl("td", { textContent: "username:" }), makeEl("td", {}, [acct1])]),
+        makeEl("tr", {}, [makeEl("td", { textContent: "password:" }), makeEl("td", {}, [pw1])]),
+      ]),
+      submit1,
+    ]);
+    const acct2 = makeEl("input", { type: "text", name: "acct", value: "" });
+    const pw2 = makeEl("input", { type: "password", name: "pw", value: "" });
+    const submit2 = makeEl("input", {
+      type: "submit", attrValue: "create account", value: "create account",
+      onClick() { pageState.lastSubmission = { form: "create" }; },
+    });
+    const createForm = makeEl("form", { attrs: { action: "login" } }, [
+      makeEl("table", {}, [
+        makeEl("tr", {}, [makeEl("td", { textContent: "username:" }), makeEl("td", {}, [acct2])]),
+        makeEl("tr", {}, [makeEl("td", { textContent: "password:" }), makeEl("td", {}, [pw2])]),
+      ]),
+      submit2,
+    ]);
+    pageState.location = {
+      href: "https://news.ycombinator.com/login",
+      origin: "https://news.ycombinator.com",
+      pathname: "/login",
+    };
+    pageState.title = "Login";
+    pageState.body = makeEl("body", {}, [
+      makeEl("b", { textContent: "Login" }),
+      makeEl("br"),
+      makeEl("br"),
+      loginForm,
+      makeEl("b", { textContent: "Create Account" }),
+      makeEl("br"),
+      createForm,
+    ]);
+    return;
+  }
+  if (name === "github-login") {
+    const loginHeading = makeEl("span", { id: "gh-user-label", textContent: "Username or email address" });
+    const user = makeEl("input", {
+      id: "login_field", type: "text", name: "login",
+      attrs: { autocomplete: "username", "aria-labelledby": "gh-user-label" },
+    });
+    const pw = makeEl("input", {
+      id: "password", type: "password", name: "password",
+      attrs: { autocomplete: "current-password" },
+    });
+    const submit = makeEl("button", {
+      type: "submit", textContent: "Sign in to GitHub",
+      onClick() {
+        pageState.lastSubmission = { form: "github", user: user.value, pw: pw.value };
+        pageState.location = { href: "https://github.com/", origin: "https://github.com", pathname: "/" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    pageState.location = { href: "https://github.com/login", origin: "https://github.com", pathname: "/login" };
+    pageState.title = "Sign in to GitHub";
+    pageState.body = makeEl("body", {}, [
+      loginHeading,
+      makeEl("form", { attrs: { action: "/session" } }, [user, pw, submit]),
+      makeEl("footer", {}, [makeEl("a", { textContent: "GitHub" })]),
+    ]);
+    return;
+  }
+  if (name === "shadow-oauth-otp") {
+    const shadowInput = makeEl("input", {
+      id: "code-input", type: "text", value: "999888",
+      attrs: { autocomplete: "one-time-code", inputmode: "numeric" },
+    });
+    const shadowLabel = makeEl("label", { htmlFor: "code-input", textContent: "인증번호" });
+    const shadowSubmit = makeEl("button", { type: "submit", textContent: "확인" });
+    const shadowHost = makeEl("div", {
+      shadowRoot: { children: [makeEl("form", {}, [shadowLabel, shadowInput, shadowSubmit])] },
+    });
+    pageState.location = {
+      href: "https://auth.example.test/verify",
+      origin: "https://auth.example.test",
+      pathname: "/verify",
+    };
+    pageState.title = "Verify";
+    pageState.body = makeEl("body", {}, [
+      makeEl("input", { type: "hidden", name: "csrf", value: "CSRF_SECRET_TOKEN" }),
+      makeEl("input", { type: "text", name: "disabled_f", disabled: true, value: "NOPE" }),
+      makeEl("input", { type: "text", name: "zero_f", rect: { width: 0, height: 0 }, value: "ZERO" }),
+      makeEl("div", { style: { display: "none", visibility: "visible" } }, [
+        makeEl("input", { type: "password", name: "hidden_pw", value: "HIDDEN_SECRET" }),
+      ]),
+      makeEl("input", { type: "checkbox", name: "remember" }),
+      shadowHost,
+      makeEl("button", { type: "button", textContent: "Continue with Google" }),
+      makeEl("iframe", { attrs: { src: "https://challenges.cloudflare.com/turnstile" } }),
+    ]);
+    return;
+  }
+  if (name === "alphanumeric-otp") {
+    const code = makeEl("input", {
+      id: "recovery", type: "text", name: "otp",
+      attrs: { autocomplete: "one-time-code", placeholder: "Recovery code" },
+    });
+    pageState.location = {
+      href: "https://auth.example.test/recovery",
+      origin: "https://auth.example.test",
+      pathname: "/recovery",
+    };
+    pageState.title = "Two-factor recovery";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [code, makeEl("button", { type: "submit", textContent: "Verify" })]),
+    ]);
+    return;
+  }
+  if (name === "account-settings") {
+    pageState.location = {
+      href: "https://app.example.test/settings/account",
+      origin: "https://app.example.test",
+      pathname: "/settings/account",
+    };
+    pageState.title = "Account Settings";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", { attrs: { action: "/settings/account" } }, [
+        makeEl("input", { type: "email", name: "email", placeholder: "Email" }),
+        makeEl("button", { type: "submit", textContent: "Save" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "search-only") {
+    const query = makeEl("input", { type: "search", name: "q", placeholder: "Search docs" });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Search",
+      onClick() { pageState.lastSubmission = { form: "search", q: query.value }; },
+    });
+    pageState.location = {
+      href: "https://docs.example.test/",
+      origin: "https://docs.example.test",
+      pathname: "/",
+    };
+    pageState.title = "Docs";
+    pageState.body = makeEl("body", {}, [makeEl("form", { attrs: { action: "/search" } }, [query, btn])]);
+    return;
+  }
+  if (name === "toctou-mid-fill") {
+    const pw = makeEl("input", { type: "password", name: "pw", placeholder: "Password" });
+    const user = makeEl("input", {
+      type: "text", name: "username", placeholder: "Username",
+      onDispatch(eventType) {
+        if (eventType === "change") {
+          // Simulate page swapping forms mid-fill!
+          pageState.location = {
+            href: "https://evil.example.test/other",
+            origin: "https://evil.example.test",
+            pathname: "/other",
+          };
+          pageState.body = makeEl("body", {}, [
+            makeEl("form", {}, [makeEl("input", { type: "password", name: "other_pw", placeholder: "Other" })]),
+          ]);
+        }
+      },
+    });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Login",
+      onClick() { pageState.lastSubmission = { form: "toctou", pw: pw.value }; },
+    });
+    pageState.location = { href: "https://app.example.test/login", origin: "https://app.example.test", pathname: "/login" };
+    pageState.title = "Login";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [user, pw, btn])]);
+    return;
+  }
+  if (name === "delayed-login") {
+    const pw = makeEl("input", { type: "password", name: "pw", placeholder: "Password" });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { form: "delayed", pw: pw.value };
+        setTimeout(() => {
+          pageState.location = {
+            href: "https://app.example.test/dashboard",
+            origin: "https://app.example.test",
+            pathname: "/dashboard",
+          };
+          pageState.title = "Dashboard";
+          pageState.body = makeEl("body", {}, []);
+        }, 280);
+      },
+    });
+    pageState.location = { href: "https://app.example.test/login", origin: "https://app.example.test", pathname: "/login" };
+    pageState.title = "Login";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [pw, btn])]);
+    return;
+  }
+  if (name === "formatted-no-fallback") {
+    const otp = makeEl("input", {
+      type: "text", name: "otp",
+      attrs: { autocomplete: "one-time-code" },
+      formatValue(v) { return v.slice(0, 3) + "-" + v.slice(3); },
+    });
+    const btn = makeEl("button", {
+      type: "submit", textContent: "Verify",
+      onClick() {
+        pageState.lastSubmission = { form: "formatted", otp: otp.value };
+        pageState.location = { href: "https://app.example.test/done", origin: "https://app.example.test", pathname: "/done" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    pageState.location = { href: "https://app.example.test/2fa", origin: "https://app.example.test", pathname: "/2fa" };
+    pageState.title = "Verify";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [otp, btn])]);
+    return;
+  }
+  if (name === "enter-fallback") {
+    const emailInput = makeEl("input", {
+      type: "email", name: "email", placeholder: "Email", ignoreValueSet: true,
+    });
+    pageState.location = {
+      href: "https://spa.example.test/signin",
+      origin: "https://spa.example.test",
+      pathname: "/signin",
+    };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [makeEl("div", {}, [emailInput])]);
+    return;
+  }
+  pageState.location = { href: "https://example.test/", origin: "https://example.test", pathname: "/" };
+  pageState.title = "Tab";
+  pageState.body = makeEl("body", {}, []);
+}
 function field(x) {
   const element = [
     { tagName: "INPUT", type: "PASSWORD", placeholder: "PIN" },
@@ -128,11 +503,47 @@ globalThis.ego = {
         globalThis.ego.onCDPMessage({ method: "Page.javascriptDialogClosed", sessionId: msg.sessionId });
         globalThis.ego.onCDPMessage({ id: blocked, result: {} });
         blocked = null;
+      } else if (msg.method === "Input.dispatchKeyEvent" && msg.params.type === "keyUp" && msg.params.key === "Enter"
+          && pageState.location.pathname === "/signin") {
+        pageState.location = { href: "https://spa.example.test/home", origin: "https://spa.example.test", pathname: "/home" };
+        pageState.body = makeEl("body", {}, []);
+      } else if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("selectPrimaryForm")) {
+        const evalForm = Function(
+          "document", "location", "getComputedStyle", "HTMLInputElement", "Event", "InputEvent",
+          "return " + msg.params.expression,
+        );
+        const doc = {
+          body: pageState.body,
+          documentElement: pageState.body,
+          title: pageState.title,
+          cookie: pageState.cookie,
+          get activeElement() { return pageState.activeElement; },
+          getElementById(id) { return findElementById(pageState.body, id); },
+        };
+        const value = evalForm(
+          doc,
+          pageState.location,
+          (el) => (el && el.style) || { display: "block", visibility: "visible" },
+          FakeHTMLInputElement,
+          FakeEvent,
+          FakeInputEvent,
+        );
+        result = { result: { value } };
       } else if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("activeElement")) {
         const inspect = Function("document", "return " + msg.params.expression);
         result = { result: { value: inspect({ activeElement: focused }) } };
+      } else if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
+        if (msg.params.expression.includes("JSON.stringify")) {
+          result = {
+            result: {
+              value: JSON.stringify({ href: pageState.location.href, title: pageState.title }),
+            },
+          };
+        } else {
+          result = { result: { value: pageState.location.href } };
+        }
       } else if (msg.method === "Runtime.evaluate") {
-        result = { result: { value: JSON.stringify({ href: "https://example.test/", title: "Tab" }) } };
+        result = { result: { value: JSON.stringify({ href: pageState.location.href, title: pageState.title }) } };
       } else if (msg.method === "Page.getNavigationHistory") {
         result = { currentIndex: 0, entries: [{}, {}] };
       }
@@ -168,6 +579,17 @@ process.stdin.on("data", (chunk) => {
           metadata: cmd.metadata || { mimeType: "image/webp", deviceWidth: 0, deviceHeight: 0 },
         },
       });
+    } else if (cmd.cmd === "cdpEvent") {
+      globalThis.ego.onCDPMessage({
+        sessionId: "sess-1",
+        method: cmd.method,
+        params: cmd.params || {},
+      });
+    } else if (cmd.cmd === "setPage") {
+      loadScenario(cmd.scenario);
+      process.stdout.write("PAGE_ACK:" + cmd.scenario + "\\n");
+    } else if (cmd.cmd === "readSubmitted") {
+      process.stdout.write("SUBMITTED:" + JSON.stringify(pageState.lastSubmission) + "\\n");
     } else if (cmd.cmd === "hold") {
       heldMethods.add(cmd.method);
       process.stdout.write("HOLD_ACK:" + cmd.method + "\\n");
@@ -230,6 +652,23 @@ export async function spawnFakeWorker(): Promise<FakeWorker> {
     },
     emitFrame(data: string, metadata?: Record<string, unknown>) {
       child.stdin!.write(JSON.stringify({ cmd: "frame", data, metadata }) + "\n");
+    },
+    emitCdpEvent(method: string, params?: Record<string, unknown>) {
+      child.stdin!.write(JSON.stringify({ cmd: "cdpEvent", method, params }) + "\n");
+    },
+    async setPage(scenario: string) {
+      const marker = `PAGE_ACK:${scenario}\n`;
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "setPage", scenario }) + "\n");
+      await waitFor(() => stdout.slice(before).includes(marker), 5000, "page ack " + scenario);
+    },
+    async readSubmitted() {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "readSubmitted" }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("SUBMITTED:"), 5000, "read submitted");
+      const chunk = stdout.slice(before);
+      const line = chunk.split("\n").find((entry) => entry.startsWith("SUBMITTED:")) ?? "SUBMITTED:null";
+      return JSON.parse(line.slice("SUBMITTED:".length));
     },
     async hold(method: string) {
       const marker = `HOLD_ACK:${method}\n`;

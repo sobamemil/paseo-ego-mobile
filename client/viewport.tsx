@@ -1,8 +1,10 @@
-import { Pressable, Text, View } from "react-native";
+import { useCallback } from "react";
+import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import type { EgoInputEvent } from "../shared/contracts";
+import type { Size } from "../shared/geometry";
 import { FrameImage } from "./frame-image";
 import { messages } from "./messages";
 import { useViewportGestures } from "./use-viewport-gesture";
@@ -14,9 +16,12 @@ export interface ViewportProps {
   controlled: boolean;
   resetKey?: string;
   onInput(event: EgoInputEvent): void;
+  onSizeChange?(size: Size): void;
 }
 
-export function Viewport({ frame, theme, compact, controlled, resetKey, onInput }: ViewportProps) {
+export function Viewport({
+  frame, theme, compact, controlled, resetKey, onInput, onSizeChange,
+}: ViewportProps) {
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const gestures = useViewportGestures({
@@ -25,6 +30,13 @@ export function Viewport({ frame, theme, compact, controlled, resetKey, onInput 
     onRightClick: (x, y) => onInput({ kind: "rightClick", x, y }),
     onWheel: (deltaX, deltaY) => onInput({ kind: "wheel", deltaX, deltaY }),
   }, frame ?? { width: 0, height: 0 }, resetKey);
+  const handleLayout = useCallback((event: LayoutChangeEvent) => {
+    gestures.onLayout(event);
+    const { width, height } = event.nativeEvent.layout;
+    if (width > 0 && height > 0) {
+      onSizeChange?.({ width, height });
+    }
+  }, [gestures.onLayout, onSizeChange]);
   const pill = {
     flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12,
     backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1, borderRadius: 22,
@@ -32,7 +44,7 @@ export function Viewport({ frame, theme, compact, controlled, resetKey, onInput 
 
   return (
     <View style={{ flex: 1, overflow: "hidden", backgroundColor: c.surface0 }}>
-      <View style={{ flex: 1 }} onLayout={gestures.onLayout}
+      <View style={{ flex: 1 }} onLayout={handleLayout}
         accessibilityLabel={t("viewport")} {...gestures.panResponder.panHandlers}>
         {frame ? (
           <FrameImage

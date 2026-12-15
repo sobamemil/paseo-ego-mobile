@@ -2,6 +2,7 @@
 export const streamSource = String.raw`
   // --- Screencast streams ---------------------------------------------------
   // key: spaceId + ":" + targetId. One worker stream per key, one SSE client.
+  const STATE_SETTLE_MS = 600;
   const streams = new Map();
 
   function stopStream(key) {
@@ -10,6 +11,10 @@ export const streamSource = String.raw`
     stream.stopping = true;
     streams.delete(key);
     clearInterval(stream.settleTimer);
+    if (stream.stateSettleTimer) {
+      clearTimeout(stream.stateSettleTimer);
+      stream.stateSettleTimer = null;
+    }
     eventHandlers.delete(stream.handler);
     const finish = () => {
       try { stream.res.end(); } catch {}
@@ -29,10 +34,10 @@ export const streamSource = String.raw`
       spaceId, targetId, key,
       res, sessionId: null, sequence: 0,
       attachAt: 0, lastFrameAt: 0,
-      handler: null, settleTimer: null, stopping: false,
+      handler: null, settleTimer: null, stateSettleTimer: null, stopping: false,
       lastWidth: 0, lastHeight: 0,
       emulation: (activeEmulations.get(key) && activeEmulations.get(key).preset) || null,
-      initialCaptured: false, settledSeq: 0, captureInFlight: false,
+      initialCaptured: false, settledSeq: 0, captureInFlight: false, capturePending: false,
       sendState: null, capture: null,
     };
     streams.set(key, stream);
@@ -101,52 +106,76 @@ export const streamSource = String.raw`
       } catch {}
     };
     const capture = async () => {
-      if (stream.captureInFlight) return;
+      if (stream.stopping) return;
+      if (stream.captureInFlight) {
+        stream.capturePending = true;
+        return;
+      }
       stream.captureInFlight = true;
+      stream.capturePending = false;
       try {
         await ensureViewportSize();
+        const captureWidth = stream.lastWidth;
+        const captureHeight = stream.lastHeight;
         const result = await sendCDP(spaceId, "Page.captureScreenshot", {
           format, quality, fromSurface: true,
         }, stream.sessionId);
         // Mark the sequence about to be pushed as settled so this very
         // capture does not re-trigger another settle capture.
         stream.settledSeq = stream.sequence + 1;
-        if (result && typeof result.data === "string") {
+        if (!stream.stopping && result && typeof result.data === "string") {
           pushFrame(result.data, format === "jpeg" ? "image/jpeg" : "image/webp",
-            stream.lastWidth, stream.lastHeight);
+            captureWidth, captureHeight);
         }
       } catch {
       } finally {
         stream.captureInFlight = false;
+        if (stream.capturePending && !stream.stopping) {
+          stream.capturePending = false;
+          void capture();
+        }
       }
     };
 
     // JavaScript dialogs pause the renderer. Show them from cached state without
     // waiting for a Runtime.evaluate that cannot complete until dismissal.
-    let page = { url: "", title: "", canGoBack: false, canGoForward: false };
+    let page = { url: "", title: "", canGoBack: false, canGoForward: false, form: null };
+    let stateSeq = 0;
     const publishState = () => send({
       ...page, type: "state", tabs: [], activeTargetId: targetId,
       dialog: stream.dialog || null, emulation: stream.emulation || null,
       controlled: true, ownership: "agent",
     });
     const sendState = async () => {
+      if (stream.stopping) return;
       if (stream.dialog) return publishState();
+      const seq = ++stateSeq;
       try {
-        const [evaluation, history] = await Promise.all([
+        const [evaluation, history, form] = await Promise.all([
           sendCDP(spaceId, "Runtime.evaluate", {
             expression: "JSON.stringify({ href: location.href, title: document.title })",
             returnByValue: true,
           }, stream.sessionId),
           sendCDP(spaceId, "Page.getNavigationHistory", {}, stream.sessionId).catch(() => null),
+          inspectForm(spaceId, stream.sessionId).catch(() => null),
         ]);
+        if (stream.stopping || seq !== stateSeq || stream.dialog) return;
         const info = JSON.parse(evaluation?.result?.value || "{}");
         page = {
           url: String(info.href || ""), title: String(info.title || ""),
           canGoBack: Boolean(history && history.currentIndex > 0),
           canGoForward: Boolean(history && history.currentIndex < history.entries.length - 1),
+          form: form || null,
         };
         publishState();
       } catch { /* The target can navigate during evaluation. */ }
+    };
+    const scheduleDelayedState = () => {
+      if (stream.stateSettleTimer) clearTimeout(stream.stateSettleTimer);
+      stream.stateSettleTimer = setTimeout(() => {
+        stream.stateSettleTimer = null;
+        if (!stream.stopping) void sendState();
+      }, STATE_SETTLE_MS);
     };
 
     stream.sendState = sendState;
@@ -171,22 +200,32 @@ export const streamSource = String.raw`
           message: String(params.message || ""),
           defaultValue: params.defaultPrompt == null ? null : String(params.defaultPrompt),
         };
-        sendState();
-      } else if (msg.method === "Page.javascriptDialogClosed" || msg.method === "Page.loadEventFired"
-        || msg.method === "Page.frameNavigated") {
-        if (msg.method === "Page.javascriptDialogClosed") stream.dialog = null;
-        sendState();
+        void sendState();
+      } else if (msg.method === "Page.javascriptDialogClosed") {
+        stream.dialog = null;
+        void sendState();
+      } else if (msg.method === "Page.frameNavigated") {
+        // Ignore subframe navigations (ads, OAuth iframes, CAPTCHA frames).
+        if (msg.params && msg.params.frame && msg.params.frame.parentId) return;
+        void sendState();
+      } else if (msg.method === "Page.loadEventFired" || msg.method === "Page.navigatedWithinDocument") {
+        void sendState();
+        scheduleDelayedState();
       }
     };
     eventHandlers.add(stream.handler);
 
     // A disconnect during attach must not leak the screencast, the target
-    // session, the event handler, or the settle timer.
+    // session, the event handler, or the settle timers.
     const cancelled = () => stream.stopping || streams.get(key) !== stream;
     const abandon = async (screencast) => {
       stream.stopping = true;
       if (streams.get(key) === stream) streams.delete(key);
       clearInterval(stream.settleTimer);
+      if (stream.stateSettleTimer) {
+        clearTimeout(stream.stateSettleTimer);
+        stream.stateSettleTimer = null;
+      }
       eventHandlers.delete(stream.handler);
       if (screencast && stream.sessionId) {
         await sendCDP(spaceId, "Page.stopScreencast", {}, stream.sessionId).catch(() => {});
@@ -200,6 +239,17 @@ export const streamSource = String.raw`
     };
 
     try {
+      const targetOwned = await withSpace(spaceId, async () => {
+        await ego.useTaskSpace(spaceId);
+        const tabs = normalizeTabs(await ego.listTabs());
+        return tabs.some((tab) => tab.targetId === targetId);
+      });
+      if (cancelled()) return await abandon(false);
+      if (!targetOwned) {
+        send({ type: "error", code: "target_not_in_space", message: "target not in space" });
+        await stopStream(key);
+        return stream;
+      }
       const attached = await sendCDP(spaceId, "Target.attachToTarget", {
         targetId, flatten: true,
       });
@@ -215,7 +265,7 @@ export const streamSource = String.raw`
         everyNthFrame: 1,
       }, stream.sessionId);
       if (cancelled()) return await abandon(true);
-      sendState();
+      void sendState();
       // Static-page crispness (G3): one capture when frames are absent and
       // one more after screencast activity settles; never spam captures.
       stream.settleTimer = setInterval(() => {
@@ -224,11 +274,11 @@ export const streamSource = String.raw`
         if (stream.lastFrameAt === 0 && !stream.initialCaptured
             && now - stream.attachAt > SETTLE_FIRST_MS) {
           stream.initialCaptured = true;
-          capture();
+          void capture();
         } else if (stream.lastFrameAt > 0 && stream.settledSeq < stream.sequence
             && now - stream.lastFrameAt > SETTLE_AFTER_FRAME_MS) {
           stream.settledSeq = stream.sequence;
-          capture();
+          void capture();
         }
       }, SETTLE_TICK_MS);
     } catch (err) {

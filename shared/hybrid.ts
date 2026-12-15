@@ -1,0 +1,219 @@
+import type { EgoFormSnapshot } from "./contracts";
+
+export type HybridViewMode = "quickFill" | "liveScreen";
+
+export interface HybridOverride {
+  readonly signature: string;
+  readonly mode: HybridViewMode;
+}
+
+export interface HybridModeState {
+  readonly activeSignature: string | null;
+  readonly override: HybridOverride | null;
+}
+
+export interface HybridReconcileResult {
+  readonly state: HybridModeState;
+  readonly mode: HybridViewMode;
+  readonly resetDrafts: boolean;
+}
+
+export interface FormSubmitOutcome {
+  readonly ok: boolean;
+  readonly submitted: boolean;
+  readonly form: EgoFormSnapshot | null;
+  readonly url: string;
+  readonly reason?: string;
+}
+
+export interface SubmitReconciliation {
+  readonly shouldApplyPageUpdate: boolean;
+  readonly nextForm: EgoFormSnapshot | null;
+  readonly nextUrl: string | null;
+  readonly nextHybridState: HybridModeState;
+  readonly updatedNoticeSignature: string | null;
+}
+
+export interface EmulationSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface KeyboardOverlapInput {
+  readonly windowHeight: number;
+  readonly containerBottom: number;
+  readonly keyboardTop: number;
+  readonly keyboardHeight: number;
+}
+
+export const INITIAL_HYBRID_STATE: Readonly<HybridModeState> = Object.freeze({
+  activeSignature: null,
+  override: null,
+});
+
+export const DEFAULT_MOBILE_WIDTH_PIXELS = 390;
+export const DEFAULT_MOBILE_HEIGHT_PIXELS = 660;
+export const MIN_EMULATION_WIDTH_PIXELS = 320;
+export const MAX_EMULATION_WIDTH_PIXELS = 1600;
+export const MIN_EMULATION_HEIGHT_PIXELS = 320;
+export const MAX_EMULATION_HEIGHT_PIXELS = 2400;
+export const EMULATION_RESIZE_THRESHOLD_PIXELS = 16;
+export const FLOATING_KEYBOARD_BOTTOM_THRESHOLD_PIXELS = 40;
+
+export function isQuickFillAvailable(
+  form: EgoFormSnapshot | null | undefined,
+): form is EgoFormSnapshot {
+  return Boolean(form && form.isAuthForm && form.fields.length > 0);
+}
+
+export function resolveHybridMode(
+  state: HybridModeState,
+  form: EgoFormSnapshot | null | undefined,
+): HybridViewMode {
+  if (!isQuickFillAvailable(form)) {
+    return "liveScreen";
+  }
+  if (state.override && state.override.signature === form.signature) {
+    return state.override.mode;
+  }
+  return "quickFill";
+}
+
+/**
+ * Reconcile hybrid mode state with a new form snapshot from the browser.
+ * New auth form signatures reset manual overrides and clear draft inputs.
+ */
+export function reconcileHybridForm(
+  state: HybridModeState,
+  form: EgoFormSnapshot | null | undefined,
+): HybridReconcileResult {
+  if (!isQuickFillAvailable(form)) {
+    return {
+      state: INITIAL_HYBRID_STATE,
+      mode: "liveScreen",
+      resetDrafts: state.activeSignature !== null,
+    };
+  }
+  if (state.activeSignature !== form.signature) {
+    const nextState: HybridModeState = {
+      activeSignature: form.signature,
+      override: null,
+    };
+    return {
+      state: nextState,
+      mode: "quickFill",
+      resetDrafts: true,
+    };
+  }
+  return {
+    state,
+    mode: resolveHybridMode(state, form),
+    resetDrafts: false,
+  };
+}
+
+/** Apply an explicit user mode switch scoped to the current auth form signature. */
+export function selectHybridMode(
+  form: EgoFormSnapshot | null | undefined,
+  mode: HybridViewMode,
+): HybridModeState {
+  if (!isQuickFillAvailable(form)) {
+    return INITIAL_HYBRID_STATE;
+  }
+  return {
+    activeSignature: form.signature,
+    override: { signature: form.signature, mode },
+  };
+}
+
+/**
+ * Reconcile a form submit response without wiping page.form on transient errors.
+ * Only successful submits and form_changed responses replace the active form.
+ */
+export function reconcileFormSubmit(
+  currentHybridState: HybridModeState,
+  currentForm: EgoFormSnapshot | null,
+  result: FormSubmitOutcome,
+): SubmitReconciliation {
+  if (result.ok) {
+    const reconciled = reconcileHybridForm(currentHybridState, result.form);
+    return {
+      shouldApplyPageUpdate: true,
+      nextForm: result.form,
+      nextUrl: result.url || null,
+      nextHybridState: reconciled.state,
+      updatedNoticeSignature: null,
+    };
+  }
+  if (result.reason === "form_changed") {
+    const reconciled = reconcileHybridForm(currentHybridState, result.form);
+    const updatedNoticeSignature = isQuickFillAvailable(result.form)
+      ? result.form.signature
+      : null;
+    return {
+      shouldApplyPageUpdate: true,
+      nextForm: result.form,
+      nextUrl: result.url || null,
+      nextHybridState: reconciled.state,
+      updatedNoticeSignature,
+    };
+  }
+  return {
+    shouldApplyPageUpdate: false,
+    nextForm: currentForm,
+    nextUrl: null,
+    nextHybridState: currentHybridState,
+    updatedNoticeSignature: null,
+  };
+}
+
+export function clampEmulationSize(width: number, height: number): EmulationSize {
+  const safeWidth = Number.isFinite(width) && width > 0
+    ? Math.round(width)
+    : DEFAULT_MOBILE_WIDTH_PIXELS;
+  const safeHeight = Number.isFinite(height) && height > 0
+    ? Math.round(height)
+    : DEFAULT_MOBILE_HEIGHT_PIXELS;
+  return {
+    width: Math.min(MAX_EMULATION_WIDTH_PIXELS, Math.max(MIN_EMULATION_WIDTH_PIXELS, safeWidth)),
+    height: Math.min(MAX_EMULATION_HEIGHT_PIXELS, Math.max(MIN_EMULATION_HEIGHT_PIXELS, safeHeight)),
+  };
+}
+
+export function shouldUpdateEmulationSize(
+  previous: EmulationSize | null,
+  next: EmulationSize,
+): boolean {
+  if (!previous) {
+    return true;
+  }
+  return Math.abs(previous.width - next.width) >= EMULATION_RESIZE_THRESHOLD_PIXELS
+    || Math.abs(previous.height - next.height) >= EMULATION_RESIZE_THRESHOLD_PIXELS;
+}
+
+/**
+ * Compute exact overlap between container bottom and a docked soft keyboard.
+ * Treats floating or undocked iPad keyboards as zero overlap.
+ */
+export function computeKeyboardOverlap(input: KeyboardOverlapInput): number {
+  const { windowHeight, containerBottom, keyboardTop, keyboardHeight } = input;
+  if (!Number.isFinite(keyboardHeight) || keyboardHeight <= 0) {
+    return 0;
+  }
+  const safeWindowHeight = Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 0;
+  const resolvedKeyboardTop = Number.isFinite(keyboardTop) && keyboardTop > 0
+    ? keyboardTop
+    : safeWindowHeight - keyboardHeight;
+  if (safeWindowHeight > 0 && resolvedKeyboardTop >= safeWindowHeight) {
+    return 0;
+  }
+  if (safeWindowHeight > 0
+      && resolvedKeyboardTop + keyboardHeight < safeWindowHeight - FLOATING_KEYBOARD_BOTTOM_THRESHOLD_PIXELS) {
+    return 0;
+  }
+  const resolvedBottom = Number.isFinite(containerBottom) && containerBottom > 0
+    ? containerBottom
+    : safeWindowHeight;
+  const rawOverlap = resolvedBottom - resolvedKeyboardTop;
+  return Math.max(0, Math.min(Math.round(keyboardHeight), Math.round(rawOverlap)));
+}
