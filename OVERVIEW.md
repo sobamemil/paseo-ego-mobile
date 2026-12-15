@@ -1,21 +1,30 @@
 # Ego Mobile
 
-Open **Ego Mobile** in the Paseo sidebar, Command Center, or a Workspace Panel. The workspace slash command is `/ego-mobile`. Choose a space to see its active browser tab. A panel follows the space name and restores its default title when you return to the list.
+Ego Mobile lets you take over when an agent pauses on a browser login, two-factor prompt, or CAPTCHA, and finish it directly from Paseo on your phone, tablet, desktop, or browser. Open **Ego Mobile** from the Paseo sidebar, Command Center, a Workspace Panel, the `/ego-mobile` workspace command, or the sign-in card at the bottom of an agent chat. A panel updates its title to the active space name and restores the default title when you return to the space list.
 
 ## Setup
 
-Use Paseo 0.20.3 or later on macOS, Linux, or Windows. Install ego lite on the same computer as the Paseo daemon first. The host looks up `ego-browser` from your settings, `EGO_BROWSER_PATH` or `EGO_BROWSER_BIN`, `PATH`, and standard per-OS installation folders. If the daemon cannot locate it, set the executable path in **Ego Mobile Settings**. The client runs on mobile, desktop, and web.
+Ego Mobile requires Paseo 0.20.3 or later on macOS, Linux, or Windows. Install ego lite on the same machine as the Paseo daemon first. The daemon checks any configured path, `EGO_BROWSER_PATH`, `EGO_BROWSER_BIN`, `PATH`, and standard per-OS installation folders to locate `ego-browser` automatically.
 
-## Using a space
+Open **Settings → Plugins → Ego Mobile Settings** to check the live connection card at the top. When connected, it displays the detected profile count, active space count, and waiting spaces. If automatic detection cannot find `ego-browser`, expand **Advanced: ego-browser path** in the settings screen and enter the executable path.
 
-- **Live Screen** shows the active tab. Direct Screen Typing uses the keyboard in the screen view, and desktop web supports mouse wheel scrolling.
-- **Quick Fill** appears for recognized login, sign-up, and verification forms across multiple languages. When enabled, non-background agents receive the `ego_mobile_bind_space` tool so waiting spaces appear directly in that chat. Unassigned waiting spaces can also appear in chat or in the space list.
-- Choose **Done** when finished. Closing the screen attempts a best-effort release, and reaching the idle cleanup timeout also releases mobile control and stops streams.
+## Quick Fill and Live Screen
 
-The settings screen includes frame format (JPEG by default), quality, handoff notifications, check interval, dynamic profile selection by name, idle release timeout, automatic agent binding, unassigned chat banner toggle, and custom search engine URL. Numeric edits and search URLs are checked when you leave the field.
+- **Quick Fill**: Detects login, sign-up, and verification forms across multiple languages and renders native fields inside the chat footer card or the browser view. When a page requires single sign-on or a CAPTCHA, switch to **Live Screen**.
+- **Live Screen**: Streams the active browser tab so you can tap, scroll (including mouse wheel scrolling on desktop web), switch between desktop and mobile layouts, manage tabs, handle browser dialogs, and type with the screen keyboard.
+- **Chat binding**: When enabled, non-background agents across all providers receive the `ego_mobile_bind_space` tool so waiting spaces appear right inside that conversation. Unassigned waiting spaces can also appear in chat when no space is bound to the current agent.
+- **Returning control**: Tap **Done** when finished to return control to the agent. Closing the screen also releases control, and reaching the idle auto-release timeout clears viewport emulation, stops active streams, and returns control automatically.
 
-## Data and limitations
+## Settings
 
-The plugin generates `worker.mjs` and `worker-config.json` with owner-only permissions (`0600`) inside the plugin runtime directory (`0700`) to run the local browser bridge. The bridge listens on loopback only, verifies requests with a per-launch Bearer token, limits `POST /cdp` to navigation, input, dialog, and viewport emulation methods, and exits when idle without active streams, controlled spaces, or waiting spaces.
+Settings are grouped into three sections, and each option includes an expandable `ⓘ` help note:
 
-Quick Fill inspects form metadata such as field labels, types, and autocomplete hints without reading field values or cookies. Frames and submitted text travel through Paseo, so a visible page can contain sensitive information. The plugin does not provide a credential vault. Some forms require manual completion on **Live Screen**.
+- **Display & Stream**: Frame format (`JPEG` by default or `WebP`), quality (`Low`, `Medium`, `High`), and idle auto-release timeout (`30–900` seconds, default `120`).
+- **Agent Handoff & Alerts**: Toggle automatic chat binding (`ego_mobile_bind_space`), unassigned waiting spaces in chat, sign-in request notifications, and the waiting check interval (`3–60` seconds, default `5`).
+- **Browser & Search**: Choose the default ego lite profile by name when connected, pick a default address bar search engine with one-tap presets (`Google`, `DuckDuckGo`, `Naver`, or a `Custom` URL template using `{query}`), and optionally override the `ego-browser` executable path.
+
+## Privacy, security, and limits
+
+To bridge the local browser, the plugin generates `worker.mjs`, `worker-config.json`, and `worker-ready.json` with owner-only permissions (`0600`) inside a private runtime directory (`0700`). The bridge listens only on loopback, authenticates requests with a per-launch Bearer token, restricts `POST /cdp` to navigation, input, dialog, and viewport emulation methods, and exits automatically once no active streams, controlled spaces, or waiting spaces remain.
+
+Quick Fill inspects only form metadata such as field labels, input types, and autocomplete hints, without reading existing field values or browser cookies. Screen frames and submitted text travel through Paseo between your client and daemon host, so visible browser tabs can contain sensitive information. Ego Mobile does not include a credential vault, and flows such as OAuth or CAPTCHAs must be completed manually on **Live Screen**.

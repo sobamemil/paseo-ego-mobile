@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseInterval } from "../client/settings-draft";
+import {
+  detectSearchEnginePreset,
+  parseInterval,
+  SEARCH_ENGINE_PRESETS,
+  searchEnginePresetUrl,
+} from "../client/settings-draft";
 import { displayProfile, selectedSpaceTitle } from "../client/space-labels";
 import en from "../client/locales/en.json";
 import ko from "../client/locales/ko.json";
@@ -12,7 +17,13 @@ import {
   selectBannerSpace,
   shouldSuppressUtilityBlur,
 } from "../shared/browser";
-import { EgoFocusedInputSchema, EgoSummaryEventSchema, egoInputRpc } from "../shared/contracts";
+import {
+  EgoFocusedInputSchema,
+  EgoSummaryEventSchema,
+  egoInputRpc,
+  normalizeNavigationUrl,
+} from "../shared/contracts";
+import { DEFAULT_SEARCH_ENGINE_URL, isValidSearchEngineUrl } from "../shared/settings";
 
 test("locale keys match and both product titles use Ego Mobile", () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(ko).sort());
@@ -149,4 +160,42 @@ test("panel title follows space zero, renaming, going offline and returning to t
   assert.equal(selectedSpaceTitle(summary, null), null);
   assert.equal(selectedSpaceTitle({ ...summary, available: false }, 0), null);
   assert.equal(selectedSpaceTitle(null, 0), null);
+});
+
+test("search engine presets detect Google, DuckDuckGo, Naver, and custom templates", () => {
+  assert.equal(detectSearchEnginePreset(""), "google");
+  assert.equal(detectSearchEnginePreset("   "), "google");
+  assert.equal(detectSearchEnginePreset(DEFAULT_SEARCH_ENGINE_URL), "google");
+  assert.equal(detectSearchEnginePreset(searchEnginePresetUrl("google")), "google");
+  assert.equal(detectSearchEnginePreset("https://duckduckgo.com/?q={query}"), "duckduckgo");
+  assert.equal(detectSearchEnginePreset("https://search.naver.com/search.naver?query={query}"), "naver");
+  assert.equal(detectSearchEnginePreset("  https://search.naver.com/search.naver?query={query}  "), "naver");
+  assert.equal(detectSearchEnginePreset("https://kagi.com/search?q={query}"), "custom");
+  assert.equal(detectSearchEnginePreset("https://example.com/find"), "custom");
+
+  for (const preset of SEARCH_ENGINE_PRESETS) {
+    const url = searchEnginePresetUrl(preset.id);
+    assert.equal(url, preset.url);
+    assert.equal(isValidSearchEngineUrl(url), true);
+    assert.equal(url.includes("{query}"), true);
+    const nav = normalizeNavigationUrl("paseo test", url);
+    assert.equal(nav.ok, true);
+  }
+});
+
+test("locale placeholders match between en and ko and avoid legacy or banned text", () => {
+  const placeholderNames = (text: string): string[] =>
+    Array.from(text.matchAll(/{{([a-zA-Z0-9_]+)}}/g), (match) => match[1]).sort();
+
+  for (const key of Object.keys(en) as Array<keyof typeof en>) {
+    assert.deepEqual(
+      placeholderNames(en[key]),
+      placeholderNames(ko[key]),
+      `placeholder mismatch for ${key}`,
+    );
+    assert.equal(/[—~]/.test(en[key]), false, `unexpected punctuation in en.${key}`);
+    assert.equal(/[—~]/.test(ko[key]), false, `unexpected punctuation in ko.${key}`);
+  }
+  assert.equal(/\bPATH\b/i.test(en.settingsPathHint), false);
+  assert.equal(/\bPATH\b/i.test(ko.settingsPathHint), false);
 });

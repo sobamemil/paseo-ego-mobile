@@ -12,18 +12,20 @@ Use Paseo 0.20.3 or later on macOS, Linux, or Windows. Install ego lite on the d
 
 ## Host settings
 
-| Setting | Default | Behavior |
-| --- | --- | --- |
-| Browser path | Empty | Dynamically resolve `ego-browser` unless a path is configured. |
-| Frame format | `jpeg` | JPEG or WebP. |
-| Quality | `medium` | Low, medium, or high. |
-| Handoff notifications | On | Notify on a transition into a waiting state. |
-| Handoff check interval | 5 seconds | Whole seconds from 3 to 60. |
-| Default profile | Default profile | Choose a loaded profile by name when ego lite is reachable. |
-| Idle release timeout | 120 seconds | Whole seconds from 30 to 900. Clears emulation, stops streams, and releases space control. |
-| Auto-bind spaces to chats | On | Inject `PASEO_EGO_MOBILE_AGENT_ID`, `ego_mobile_bind_space`, and a short system note across all providers. |
-| Show unassigned spaces in chat | On | Show unowned waiting spaces in chat when no space is bound to the current agent. |
-| Search engine URL | Google (`{query}`) | Custom http/https search template. Empty resets to Google. |
+The settings screen (`client/settings.tsx`) opens with a live host connection card showing `ego lite` availability, detected profile count, space count, waiting count, and a refresh button. Every option includes an expandable `ⓘ` help note, grouped into three sections:
+
+| Section | Setting | Default | Behavior |
+| --- | --- | --- | --- |
+| Display & Stream | Frame format | `jpeg` | Segmented toggle for `JPEG` or `WebP`. |
+| Display & Stream | Quality | `medium` | Segmented toggle for `low`, `medium`, or `high`. |
+| Display & Stream | Auto-release when idle | `120` seconds | Whole seconds from `30` to `900`. Clears emulation, stops streams, and releases space control. |
+| Agent Handoff & Alerts | Auto-bind browsers to chats | On | Inject `PASEO_EGO_MOBILE_AGENT_ID`, `ego_mobile_bind_space`, and a short system note across all providers. |
+| Agent Handoff & Alerts | Show unassigned waiting spaces | On | Show unowned waiting spaces in chat when no space is bound to the current agent. |
+| Agent Handoff & Alerts | Notify on sign-in requests | On | Notify on a transition into a waiting state. |
+| Agent Handoff & Alerts | Waiting check interval | `5` seconds | Whole seconds from `3` to `60`. |
+| Browser & Search | Default profile | Default (automatic) | Choose a loaded profile by name when ego lite is reachable. |
+| Browser & Search | Default search engine | Google (`{query}`) | One-tap preset chips (`Google`, `DuckDuckGo`, `Naver`, `Custom`). Custom expands an HTTP/HTTPS URL field supporting `{query}`. |
+| Browser & Search | Advanced: ego-browser path | Empty | Collapsible path override. Blank enables automatic detection. |
 
 ## Server contract
 
