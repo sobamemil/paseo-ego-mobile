@@ -2,14 +2,26 @@
   "id": "ego-mobile",
   "name": "Ego Mobile",
   "description": "View and control your local ego lite browser from Paseo on mobile, desktop, and web.",
-  "media": [],
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/promo/en/01-hero.png",
+    "assets/promo/en/02-inline-quick-fill.png",
+    "assets/promo/en/03-live-screen.png",
+    "assets/promo/en/04-settings-profiles.png"
+  ],
   "requirements": {
     "paseo": ">=0.20.3"
   },
   "translations": {
     "ko": {
       "name": "Ego Mobile",
-      "description": "모바일·데스크톱·웹 Paseo에서 맥의 ego lite 브라우저 화면을 보고 로그인과 조작을 직접 처리합니다."
+      "description": "모바일·데스크톱·웹 Paseo에서 로컬 ego lite 브라우저 화면을 보고 로그인과 조작을 직접 처리합니다.",
+      "media": [
+        "assets/promo/ko/01-hero.png",
+        "assets/promo/ko/02-inline-quick-fill.png",
+        "assets/promo/ko/03-live-screen.png",
+        "assets/promo/ko/04-settings-profiles.png"
+      ]
     }
   }
 }

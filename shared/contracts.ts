@@ -1,7 +1,11 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export { normalizeNavigationUrl, type NavigationResult } from "./navigation";
+export {
+  normalizeNavigationUrl,
+  type NavigationErrorReason,
+  type NavigationResult,
+} from "./navigation";
 
 // ---------------------------------------------------------------------------
 // Domain schemas
@@ -59,6 +63,7 @@ export const EgoFormFieldSchema = z.object({
   id: z.string(),
   kind: EgoFormFieldKindSchema,
   label: z.string(),
+  fallbackKind: EgoFormFieldKindSchema.optional(),
   placeholder: z.string().nullable(),
   autocomplete: z.string().nullable(),
   hasValue: z.boolean(),
@@ -78,6 +83,15 @@ export type EgoFormSnapshot = z.infer<typeof EgoFormSnapshotSchema>;
 // ---------------------------------------------------------------------------
 // RPC contracts
 // ---------------------------------------------------------------------------
+
+export const egoProfilesListRpc = defineRpc({
+  name: "ego.profiles.list",
+  input: z.object({}),
+  output: z.object({
+    available: z.boolean(),
+    profiles: z.array(EgoProfileSchema),
+  }),
+});
 
 export const egoStatusRpc = defineRpc({
   name: "ego.status",
@@ -167,7 +181,13 @@ export const EgoInputEventSchema = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("doubleTap"), x: z.number(), y: z.number() }),
   z.object({ kind: z.literal("rightClick"), x: z.number(), y: z.number() }),
-  z.object({ kind: z.literal("wheel"), deltaX: z.number(), deltaY: z.number() }),
+  z.object({
+    kind: z.literal("wheel"),
+    deltaX: z.number(),
+    deltaY: z.number(),
+    x: z.number().optional(),
+    y: z.number().optional(),
+  }),
   z.object({ kind: z.literal("insertText"), text: z.string() }),
   z.object({
     kind: z.literal("textDelta"),

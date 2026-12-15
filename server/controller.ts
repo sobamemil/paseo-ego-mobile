@@ -1,11 +1,12 @@
 import type { EgoMobileSettings } from "../shared/settings";
 import { z } from "zod";
 import {
-  egoFormInspectRpc, egoFormSubmitRpc, egoSpaceCreateRpc, egoSpaceControlRpc, egoSpaceCloseRpc,
-  egoTabsListRpc, normalizeNavigationUrl, SpaceListSchema,
-  type EgoEmulationPreset, type EgoFormSnapshot, type EgoOwnership, type EgoStreamEvent,
+  EgoProfileSchema, egoFormInspectRpc, egoFormSubmitRpc, egoSpaceCreateRpc, egoSpaceControlRpc,
+  egoSpaceCloseRpc, egoTabsListRpc, normalizeNavigationUrl, SpaceListSchema,
+  type EgoEmulationPreset, type EgoFormSnapshot, type EgoOwnership, type EgoProfile, type EgoStreamEvent,
   type EgoTab, type EgoTaskSpace,
 } from "../shared/contracts";
+import { DEFAULT_MOBILE_HEIGHT_PIXELS, DEFAULT_MOBILE_WIDTH_PIXELS } from "../shared/hybrid";
 import { dispatchInput, type InputRequest, type InputResult } from "./controller-input";
 import { createStreamRooms } from "./stream-rooms";
 import type { WorkerBridge } from "./worker-manager";
@@ -15,6 +16,7 @@ export interface ControlledSpace {
   emulationPreset: EgoEmulationPreset | null;
   mobileTakenAt: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  leaseGen: number;
 }
 
 export interface ControllerDeps {
@@ -27,11 +29,13 @@ export interface ControllerDeps {
 }
 
 const SELF_RELEASE_WINDOW_MS = 15_000;
+const MILLISECONDS_PER_SECOND = 1000;
 
 export interface EgoController {
   status(): Promise<{
     available: boolean; version: string | null; nodeVersion: string | null; error: string | null;
   }>;
+  profilesList(): Promise<{ available: boolean; profiles: EgoProfile[] }>;
   spaceCreate(input: { profileId?: string; name?: string }): Promise<{ space: EgoTaskSpace }>;
   spaceControl(input: {
     spaceId: number; action: "take" | "release";
@@ -93,11 +97,38 @@ export function createController(deps: ControllerDeps): EgoController {
 
   const controlled = new Map<number, ControlledSpace>();
   const selfReleased = new Map<number, number>();
-  const rooms = createStreamRooms(deps, cancelIdleRelease, scheduleIdleRelease);
+  const viewportSizes = new Map<string, { width: number; height: number }>();
+  const spaceLocks = new Map<number, Promise<void>>();
+  const leaseGenerations = new Map<number, number>();
+  const state = { disposed: false };
+  const rooms = createStreamRooms(
+    deps,
+    cancelIdleRelease,
+    scheduleIdleRelease,
+    (spaceId, targetId, size) => {
+      viewportSizes.set(spaceId + ":" + targetId, size);
+    },
+  );
+
+  async function withSpaceLock<T>(spaceId: number, fn: () => Promise<T>): Promise<T> {
+    const previous = spaceLocks.get(spaceId) ?? Promise.resolve();
+    const current = previous.then(fn, fn);
+    const tail = current.then(() => {}, () => {});
+    spaceLocks.set(spaceId, tail);
+    try {
+      return await current;
+    } finally {
+      if (spaceLocks.get(spaceId) === tail) {
+        spaceLocks.delete(spaceId);
+      }
+    }
+  }
 
   async function clearEmulation(spaceId: number): Promise<void> {
     const entry = controlled.get(spaceId);
-    if (!entry || !entry.emulationPreset) return;
+    if (!entry || !entry.emulationPreset) {
+      return;
+    }
     try {
       await deps.bridge.request("GET", "/emulation?spaceId=" + spaceId + "&preset=desktop");
     } catch (error) {
@@ -106,18 +137,61 @@ export function createController(deps: ControllerDeps): EgoController {
     entry.emulationPreset = null;
   }
 
+  async function releaseSpaceUnlocked(
+    spaceId: number,
+    requestedMode?: "restore" | "hand_to_agent" | "keep_user",
+  ): Promise<{ ok: boolean; ownership: EgoOwnership }> {
+    cancelIdleRelease(spaceId);
+    const entry = controlled.get(spaceId);
+    const releaseMode = requestedMode
+      || (entry && entry.originalOwnership === "agentDelegatedToUser" ? "restore" : "hand_to_agent");
+    try {
+      await clearEmulation(spaceId);
+      rooms.stopSpace(spaceId);
+      const result = egoSpaceControlRpc.output.parse(await deps.bridge.request(
+        "POST", "/space/control", { spaceId, action: "release", releaseMode },
+      ));
+      selfReleased.set(spaceId, now());
+      return { ok: result.ok, ownership: result.ownership };
+    } finally {
+      controlled.delete(spaceId);
+    }
+  }
+
+  async function releaseIdleSpace(spaceId: number, expectedGen: number): Promise<void> {
+    try {
+      await withSpaceLock(spaceId, async () => {
+        if (state.disposed) {
+          return;
+        }
+        const entry = controlled.get(spaceId);
+        if (!entry || entry.leaseGen !== expectedGen) {
+          return;
+        }
+        await releaseSpaceUnlocked(spaceId);
+      });
+    } catch (error) {
+      log("idle release failed: " + String(error));
+    }
+  }
+
   function scheduleIdleRelease(spaceId: number): void {
     const entry = controlled.get(spaceId);
-    if (!entry) return;
-    if (entry.idleTimer) clearTimer(entry.idleTimer);
+    if (!entry || state.disposed) {
+      return;
+    }
+    if (entry.idleTimer) {
+      clearTimer(entry.idleTimer);
+    }
     const seconds = deps.settings().idleReleaseSeconds;
+    const expectedGen = entry.leaseGen;
     entry.idleTimer = setTimer(() => {
       entry.idleTimer = null;
-      // Idle release clears mobile emulation and stops streams only;
-      // tabs and cookies survive.
-      void clearEmulation(spaceId);
-      rooms.stopSpace(spaceId);
-    }, seconds * 1000);
+      void releaseIdleSpace(spaceId, expectedGen);
+    }, seconds * MILLISECONDS_PER_SECOND);
+    if (typeof entry.idleTimer === "object" && entry.idleTimer && "unref" in entry.idleTimer) {
+      entry.idleTimer.unref();
+    }
   }
 
   function cancelIdleRelease(spaceId: number): void {
@@ -126,6 +200,21 @@ export function createController(deps: ControllerDeps): EgoController {
       clearTimer(entry.idleTimer);
       entry.idleTimer = null;
     }
+  }
+
+  function touchActivity(spaceId: number): void {
+    if (!controlled.has(spaceId) || rooms.hasSpace(spaceId)) {
+      return;
+    }
+    scheduleIdleRelease(spaceId);
+  }
+
+  function resolveViewportCenter(spaceId: number, targetId: string): { x: number; y: number } | undefined {
+    const known = viewportSizes.get(spaceId + ":" + targetId);
+    if (known && known.width > 0 && known.height > 0) {
+      return { x: Math.round(known.width / 2), y: Math.round(known.height / 2) };
+    }
+    return undefined;
   }
 
   const controller: EgoController = {
@@ -146,6 +235,16 @@ export function createController(deps: ControllerDeps): EgoController {
       }
     },
 
+    async profilesList() {
+      try {
+        const raw = await deps.bridge.request("GET", "/profiles");
+        const parsed = z.object({ profiles: z.array(EgoProfileSchema) }).parse(raw);
+        return { available: true, profiles: parsed.profiles };
+      } catch {
+        return { available: false, profiles: [] };
+      }
+    },
+
     async spaceCreate(input) {
       const body: Record<string, unknown> = {};
       const profileId = input.profileId || deps.settings().defaultProfileId;
@@ -159,52 +258,59 @@ export function createController(deps: ControllerDeps): EgoController {
 
     async spaceControl(input) {
       const { spaceId, action } = input;
-      if (action === "take") {
-        const existing = controlled.get(spaceId);
-        let originalOwnership: EgoOwnership;
-        if (existing) {
-          originalOwnership = existing.originalOwnership;
-        } else {
-          const spaces = SpaceListSchema.parse(await deps.bridge.request("GET", "/spaces"));
-          const space = spaces.spaces.find((candidate) => candidate.id === spaceId);
-          originalOwnership = space ? space.ownership : "agent";
+      return withSpaceLock(spaceId, async () => {
+        if (action === "take") {
+          const existing = controlled.get(spaceId);
+          let originalOwnership: EgoOwnership;
+          if (existing) {
+            originalOwnership = existing.originalOwnership;
+          } else {
+            const spaces = SpaceListSchema.parse(await deps.bridge.request("GET", "/spaces"));
+            const space = spaces.spaces.find((candidate) => candidate.id === spaceId);
+            originalOwnership = space ? space.ownership : "agent";
+          }
+          const result = egoSpaceControlRpc.output.parse(await deps.bridge.request(
+            "POST", "/space/control", { spaceId, action: "take" },
+          ));
+          const leaseGen = (leaseGenerations.get(spaceId) ?? 0) + 1;
+          leaseGenerations.set(spaceId, leaseGen);
+          cancelIdleRelease(spaceId);
+          controlled.set(spaceId, {
+            originalOwnership,
+            emulationPreset: existing?.emulationPreset ?? null,
+            mobileTakenAt: now(),
+            idleTimer: null,
+            leaseGen,
+          });
+          if (!rooms.hasSpace(spaceId)) {
+            scheduleIdleRelease(spaceId);
+          }
+          return { ok: result.ok, ownership: result.ownership };
         }
-        const result = egoSpaceControlRpc.output.parse(await deps.bridge.request(
-          "POST", "/space/control", { spaceId, action: "take" },
-        ));
-        cancelIdleRelease(spaceId);
-        controlled.set(spaceId, {
-          originalOwnership,
-          emulationPreset: existing?.emulationPreset ?? null,
-          mobileTakenAt: now(),
-          idleTimer: null,
-        });
-        return { ok: result.ok, ownership: result.ownership };
-      }
-      // release
-      const entry = controlled.get(spaceId);
-      const releaseMode = input.releaseMode
-        || (entry && entry.originalOwnership === "agentDelegatedToUser" ? "restore" : "hand_to_agent");
-      await clearEmulation(spaceId);
-      rooms.stopSpace(spaceId);
-      const result = egoSpaceControlRpc.output.parse(await deps.bridge.request(
-        "POST", "/space/control", { spaceId, action: "release", releaseMode },
-      ));
-      selfReleased.set(spaceId, now());
-      controlled.delete(spaceId);
-      return { ok: result.ok, ownership: result.ownership };
+        return releaseSpaceUnlocked(spaceId, input.releaseMode);
+      });
     },
 
     async spaceClose(input) {
-      rooms.stopSpace(input.spaceId);
-      const entry = controlled.get(input.spaceId);
-      if (entry && entry.idleTimer) clearTimer(entry.idleTimer);
-      controlled.delete(input.spaceId);
-      selfReleased.delete(input.spaceId);
-      const result = egoSpaceCloseRpc.output.parse(await deps.bridge.request(
-        "POST", "/space/close", { spaceId: input.spaceId },
-      ));
-      return { ok: result.ok };
+      return withSpaceLock(input.spaceId, async () => {
+        rooms.stopSpace(input.spaceId);
+        const entry = controlled.get(input.spaceId);
+        if (entry && entry.idleTimer) {
+          clearTimer(entry.idleTimer);
+        }
+        controlled.delete(input.spaceId);
+        selfReleased.delete(input.spaceId);
+        leaseGenerations.set(input.spaceId, (leaseGenerations.get(input.spaceId) ?? 0) + 1);
+        for (const key of [...viewportSizes.keys()]) {
+          if (key.startsWith(input.spaceId + ":")) {
+            viewportSizes.delete(key);
+          }
+        }
+        const result = egoSpaceCloseRpc.output.parse(await deps.bridge.request(
+          "POST", "/space/close", { spaceId: input.spaceId },
+        ));
+        return { ok: result.ok };
+      });
     },
 
     async tabsList(input) {
@@ -215,11 +321,12 @@ export function createController(deps: ControllerDeps): EgoController {
     },
 
     async tabAction(input) {
+      touchActivity(input.spaceId);
       let targetId = input.targetId ?? null;
       if (input.action === "create") {
         let url: string | undefined;
         if (input.url) {
-          const normalized = normalizeNavigationUrl(input.url);
+          const normalized = normalizeNavigationUrl(input.url, deps.settings().searchEngineUrl);
           if (!normalized.ok) return { ok: false, targetId: null, tabs: [], activeTargetId: null };
           url = normalized.url;
         }
@@ -241,14 +348,15 @@ export function createController(deps: ControllerDeps): EgoController {
 
     async navigate(input) {
       if (!controlled.has(input.spaceId)) {
-        return { ok: false, reason: "control lease required" };
+        return { ok: false, reason: "control_lease_required" };
       }
       if (!input.targetId) {
-        return { ok: false, reason: "targetId required" };
+        return { ok: false, reason: "target_id_required" };
       }
+      touchActivity(input.spaceId);
       if (input.action === "goto") {
-        if (!input.url) return { ok: false, reason: "url required" };
-        const normalized = normalizeNavigationUrl(input.url);
+        if (!input.url) return { ok: false, reason: "url_required" };
+        const normalized = normalizeNavigationUrl(input.url, deps.settings().searchEngineUrl);
         if (!normalized.ok) return { ok: false, reason: normalized.reason };
         await deps.bridge.request("POST", "/cdp", {
           spaceId: input.spaceId,
@@ -277,7 +385,7 @@ export function createController(deps: ControllerDeps): EgoController {
           ? Math.max(0, (history.result?.currentIndex ?? 1) - 1)
           : Math.min(entries.length - 1, (history.result?.currentIndex ?? 0) + 1);
         const entry = entries[index];
-        if (!entry) return { ok: false, reason: "no history entry" };
+        if (!entry) return { ok: false, reason: "no_history_entry" };
         params.entryId = entry.id;
       }
       await deps.bridge.request("POST", "/cdp", {
@@ -294,13 +402,27 @@ export function createController(deps: ControllerDeps): EgoController {
       if (!targetId) {
         return { ok: false, reason: "targetId required" };
       }
-      return dispatchInput(deps.bridge, input);
+      touchActivity(spaceId);
+      return dispatchInput(deps.bridge, input, {
+        viewportCenter: resolveViewportCenter(spaceId, targetId),
+      });
     },
 
     async emulation(input) {
       const entry = controlled.get(input.spaceId);
       if (entry) {
         entry.emulationPreset = input.preset;
+      }
+      touchActivity(input.spaceId);
+      if (input.targetId) {
+        if (input.preset === "mobile") {
+          viewportSizes.set(input.spaceId + ":" + input.targetId, {
+            width: input.width ?? DEFAULT_MOBILE_WIDTH_PIXELS,
+            height: input.height ?? DEFAULT_MOBILE_HEIGHT_PIXELS,
+          });
+        } else {
+          viewportSizes.delete(input.spaceId + ":" + input.targetId);
+        }
       }
       const query = new URLSearchParams({
         spaceId: String(input.spaceId),
@@ -351,6 +473,8 @@ export function createController(deps: ControllerDeps): EgoController {
         }
       } else if (!controlled.has(input.spaceId)) {
         return { ok: false, submitted: false, form: null, url: "", reason: "control lease required" };
+      } else {
+        touchActivity(input.spaceId);
       }
       if (!input.targetId) {
         return { ok: false, submitted: false, form: null, url: "", reason: "targetId required" };
@@ -399,10 +523,12 @@ export function createController(deps: ControllerDeps): EgoController {
     },
 
     async dispose() {
+      state.disposed = true;
       for (const entry of controlled.values()) {
         if (entry.idleTimer) clearTimer(entry.idleTimer);
       }
       controlled.clear();
+      viewportSizes.clear();
       rooms.dispose();
     },
   };

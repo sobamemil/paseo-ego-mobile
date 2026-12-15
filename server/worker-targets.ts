@@ -2,9 +2,17 @@
 export const targetRoutes = String.raw`
       if (method === "POST" && pathname === "/cdp") {
         const body = await readBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid cdp payload" });
+          return;
+        }
         const spaceId = parseSpaceId(body.spaceId);
         if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
-        const methodName = String(body.method || "");
+        const methodName = typeof body.method === "string" ? body.method : "";
+        if (!ALLOWED_CDP_METHODS.has(methodName)) {
+          sendJson(res, 403, { error: "cdp_method_forbidden" });
+          return;
+        }
         const targetId = body.targetId !== undefined ? parseTargetId(body.targetId) : null;
         if (body.targetId !== undefined && targetId === null) {
           sendJson(res, 400, { error: "invalid targetId" });

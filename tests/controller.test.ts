@@ -1,9 +1,9 @@
 import { z } from "zod";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createController } from "./controller";
-import type { StreamHandle, WorkerBridge, WorkerInfo } from "./worker-manager";
-import type { EgoMobileSettings } from "../shared/settings";
+import { createController } from "../server/controller";
+import type { StreamHandle, WorkerBridge, WorkerInfo } from "../server/worker-manager";
+import { DEFAULT_SEARCH_ENGINE_URL, type EgoMobileSettings } from "../shared/settings";
 
 const SETTINGS: EgoMobileSettings = {
   egoBrowserPath: "",
@@ -13,6 +13,9 @@ const SETTINGS: EgoMobileSettings = {
   handoffPollSeconds: 5,
   defaultProfileId: "",
   idleReleaseSeconds: 120,
+  enableAgentBindingHook: true,
+  showUnassignedBanner: true,
+  searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
 };
 
 const Body = z.object({
@@ -70,6 +73,9 @@ function fakeBridge(info: WorkerInfo | Error = { port: 1, pid: 1, nodeVersion: "
             { id: 2, name: "other", ownership: "agent", recentTabTitles: [] },
           ],
         };
+      }
+      if (path === "/profiles") {
+        return { profiles: [{ id: "prof-1", name: "Work" }, { id: "prof-2", name: "Personal" }] };
       }
       if (path.startsWith("/tabs")) {
         return { tabs: [{ targetId: "t1", title: "Tab", url: "https://a.test/" }], activeTargetId: "t1" };
@@ -177,7 +183,7 @@ test("navigate normalizes goto urls and resolves history entries", async () => {
   const controller = controllerWith(fake.bridge);
   const unowned = await controller.navigate({ spaceId: 1, targetId: "t1", action: "goto", url: "example.test" });
   assert.equal(unowned.ok, false);
-  assert.equal(unowned.reason, "control lease required");
+  assert.equal(unowned.reason, "control_lease_required");
 
   await controller.spaceControl({ spaceId: 1, action: "take" });
   const bad = await controller.navigate({ spaceId: 1, targetId: "t1", action: "goto", url: "javascript:x" });
@@ -628,4 +634,193 @@ test("openStream honors host quality setting over default client preset", () => 
   assert.equal(highFake.streams[0].query.quality, 82);
   assert.equal(highFake.streams[0].query.settleMs, 180);
   closeHigh();
+});
+
+test("idleReleaseSeconds releases space control and deletes lease, and interaction resets timer", async () => {
+  const fake = fakeBridge();
+  const scheduled: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+  const controller = createController({
+    bridge: fake.bridge,
+    settings: () => ({ ...SETTINGS, idleReleaseSeconds: 45 }),
+    setTimer: (fn, ms) => {
+      const handle = { fn, ms, cleared: false };
+      scheduled.push(handle);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (timer) => {
+      const handle = timer as unknown as { cleared: boolean };
+      handle.cleared = true;
+    },
+  });
+
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 45_000);
+
+  // Activity resets the timer.
+  await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "keyPress", key: "Tab" } });
+  assert.equal(scheduled[0].cleared, true);
+  assert.equal(scheduled.length, 2);
+
+  // Firing the active idle timer clears emulation, releases control on worker, and removes lease.
+  scheduled[1].fn();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const releaseCalls = fake.calls.filter(
+    (call) => call.path === "/space/control" && call.body?.action === "release",
+  );
+  assert.equal(releaseCalls.length, 1);
+  const afterIdle = await controller.navigate({ spaceId: 1, targetId: "t1", action: "reload" });
+  assert.equal(afterIdle.ok, false);
+  assert.equal(afterIdle.reason, "control_lease_required");
+});
+
+test("profilesList returns profiles when online and falls back safely when offline", async () => {
+  const okController = controllerWith(fakeBridge().bridge);
+  assert.deepEqual(await okController.profilesList(), {
+    available: true,
+    profiles: [{ id: "prof-1", name: "Work" }, { id: "prof-2", name: "Personal" }],
+  });
+
+  const downFake = fakeBridge();
+  downFake.bridge.request = async () => {
+    throw new Error("offline");
+  };
+  const downController = controllerWith(downFake.bridge);
+  assert.deepEqual(await downController.profilesList(), {
+    available: false,
+    profiles: [],
+  });
+});
+
+test("navigate honors custom searchEngineUrl and input wheel/insertText/dialog harden coordinates and errors", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  const leakedSecret = "TOP_SECRET_INSERT_OR_PROMPT";
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/cdp") {
+      const parsed = Body.parse(body);
+      if (parsed?.method === "Input.insertText" || parsed?.method === "Page.handleJavaScriptDialog") {
+        throw new Error("raw CDP error containing " + leakedSecret);
+      }
+    }
+    return baseRequest(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge, {
+    searchEngineUrl: "https://duckduckgo.com/?q={query}",
+  });
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  // Custom searchEngineUrl applies to search phrases.
+  const searchNav = await controller.navigate({
+    spaceId: 1, targetId: "t1", action: "goto", url: "paseo plugin",
+  });
+  assert.equal(searchNav.ok, true);
+  const navCall = fake.calls.find((call) => call.body?.method === "Page.navigate");
+  assert.equal(navCall?.body?.params?.url, "https://duckduckgo.com/?q=paseo%20plugin");
+
+  // Explicit wheel coordinates and mobile emulation viewport center are used dynamically.
+  await controller.emulation({ spaceId: 1, targetId: "t1", preset: "mobile", width: 400, height: 800 });
+  await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "wheel", deltaX: 0, deltaY: 50 } });
+  const centerWheel = fake.calls.filter((call) => call.body?.params?.type === "mouseWheel").at(-1);
+  assert.equal(centerWheel?.body?.params?.x, 200);
+  assert.equal(centerWheel?.body?.params?.y, 400);
+
+  await controller.input({
+    spaceId: 1, targetId: "t1", event: { kind: "wheel", deltaX: 0, deltaY: 50, x: 123, y: 456 },
+  });
+  const explicitWheel = fake.calls.filter((call) => call.body?.params?.type === "mouseWheel").at(-1);
+  assert.equal(explicitWheel?.body?.params?.x, 123);
+  assert.equal(explicitWheel?.body?.params?.y, 456);
+
+  // insertText and dialog failures throw sanitized errors without leaking user text.
+  await assert.rejects(
+    controller.input({ spaceId: 1, targetId: "t1", event: { kind: "insertText", text: leakedSecret } }),
+    (error: Error) => error.message === "insert_text_failed" && !error.message.includes(leakedSecret),
+  );
+  await assert.rejects(
+    controller.input({
+      spaceId: 1, targetId: "t1", event: { kind: "dialog", action: "accept", promptText: leakedSecret },
+    }),
+    (error: Error) => error.message === "dialog_failed" && !error.message.includes(leakedSecret),
+  );
+});
+
+test("spaceControl serializes take/release per spaceId, blocks stale idle release by leaseGen, and clears orphaned leases on release error", async () => {
+  const fake = fakeBridge();
+  const scheduled: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+  let releaseGate: (() => void) | null = null;
+  let failRelease = false;
+  const baseRequest = fake.bridge.request;
+  const order: string[] = [];
+
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/space/control") {
+      const parsed = Body.parse(body);
+      order.push(`start:${parsed?.action}`);
+      if (parsed?.action === "release" && releaseGate) {
+        await new Promise<void>((resolve) => {
+          const done = releaseGate!;
+          releaseGate = null;
+          const orig = done;
+          void orig;
+          setTimeout(() => {
+            resolve();
+          }, 25);
+        });
+      }
+      if (parsed?.action === "release" && failRelease) {
+        order.push("fail:release");
+        throw new Error("worker unreachable");
+      }
+      order.push(`end:${parsed?.action}`);
+    }
+    return baseRequest(method, path, body);
+  };
+
+  const controller = createController({
+    bridge: fake.bridge,
+    settings: () => ({ ...SETTINGS, idleReleaseSeconds: 30 }),
+    setTimer: (fn, ms) => {
+      const handle = { fn, ms, cleared: false };
+      scheduled.push(handle);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (timer) => {
+      const handle = timer as unknown as { cleared: boolean };
+      handle.cleared = true;
+    },
+  });
+
+  // 1. Stale idle timer from leaseGen 1 must NOT release leaseGen 2 or stop its stream.
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const gen1Timer = scheduled[0];
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const closeStream = controller.openStream({ spaceId: 1, targetId: "t1", quality: "medium" }, () => {});
+  const callsBeforeStale = fake.calls.length;
+  gen1Timer.fn();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(fake.streams[0].closed, false, "stale idle release must not stop new take stream");
+  assert.equal(
+    fake.calls.slice(callsBeforeStale).some((call) => call.path === "/space/control"),
+    false,
+    "stale idle release must not release gen 2 lease",
+  );
+  const navActive = await controller.navigate({ spaceId: 1, targetId: "t1", action: "reload" });
+  assert.equal(navActive.ok, true);
+  closeStream();
+
+  // 2. Concurrent release and take on the same spaceId serialize strictly in order.
+  order.length = 0;
+  releaseGate = () => {};
+  const releasePromise = controller.spaceControl({ spaceId: 1, action: "release" });
+  const takePromise = controller.spaceControl({ spaceId: 1, action: "take" });
+  await Promise.all([releasePromise, takePromise]);
+  assert.deepEqual(order, ["start:release", "end:release", "start:take", "end:take"]);
+
+  // 3. A failed release still clears controlled lease so the space is never orphaned.
+  failRelease = true;
+  await assert.rejects(controller.spaceControl({ spaceId: 1, action: "release" }), /worker unreachable/);
+  const afterFailedRelease = await controller.navigate({ spaceId: 1, targetId: "t1", action: "reload" });
+  assert.equal(afterFailedRelease.ok, false);
+  assert.equal(afterFailedRelease.reason, "control_lease_required");
 });

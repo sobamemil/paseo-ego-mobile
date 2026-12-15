@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  useRpc, useSubscription, useTranslation, type PluginChatFooterItemProps,
+  useRpc, useSettings, useSubscription, useTranslation, type PluginChatFooterItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { hostnameFrom, selectBannerSpace } from "../shared/browser";
+import { hostnameFrom, resolveShowUnassignedBanner, selectBannerSpace } from "../shared/browser";
 import {
   egoFormInspectRpc, egoFormSubmitRpc, egoSummarySubscription,
   type EgoFormSnapshot, type EgoSummaryEvent,
 } from "../shared/contracts";
 import { isQuickFillAvailable, resolveInlineFormSubmit } from "../shared/hybrid";
+import { egoMobileSettings } from "../shared/settings";
 import { messages } from "./messages";
 import { QuickFillCard, type QuickFillSubmitResult } from "./quick-fill-card";
 
@@ -55,8 +56,15 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     setUpdatedNoticeSignature(null);
   }, [agentId]);
 
+  const settingsState = useSettings(egoMobileSettings);
+  const showUnassignedBanner = resolveShowUnassignedBanner(
+    settingsState.status,
+    settingsState.status === "ready" ? settingsState.values.showUnassignedBanner : undefined,
+  );
   const subscription = useSubscription(egoSummarySubscription, {}, setSummary);
-  const liveSpace = subscription.status === "live" ? selectBannerSpace(summary, agentId) : null;
+  const liveSpace = subscription.status === "live"
+    ? selectBannerSpace(summary, agentId, { showUnassigned: showUnassignedBanner })
+    : null;
   const visibleLiveSpace = liveSpace && liveSpace.id !== completedSpaceId ? liveSpace : null;
   const space = retainedSpace && retainedSpace.id !== completedSpaceId ? retainedSpace : visibleLiveSpace;
   const spaceId = space?.id ?? null;

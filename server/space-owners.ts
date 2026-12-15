@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join, dirname } from "node:path";
 import { z } from "zod";
+import { resolvePluginDataDir } from "./plugin-paths";
 
-const defaultPath = join(process.env.PASEO_HOME || join(homedir(), ".paseo"),
-  "plugin-data", "ego-mobile", "space-owners.json");
+function defaultOwnersPath(): string {
+  return join(resolvePluginDataDir(), "space-owners.json");
+}
 
 const SpaceId = z.string().regex(/^(0|[1-9]\d*)$/).refine(id => Number.isSafeInteger(Number(id)));
 const Owners = z.record(SpaceId, z.string());
@@ -13,13 +14,14 @@ const Owners = z.record(SpaceId, z.string());
 export interface SpaceOwnerStore {
   get(spaceId: number): string | null;
   set(spaceId: number, agentId: string | null): void;
+  removeAgent(agentId: string): void;
   prune(liveSpaceIds: Iterable<number>): void;
   syncFromDisk(): void;
   readonly revision: number;
 }
 
 /** CLI interchange format is a JSON object keyed by decimal space IDs. */
-export function createSpaceOwnerStore({ filePath = defaultPath } = {}): SpaceOwnerStore {
+export function createSpaceOwnerStore({ filePath = defaultOwnersPath() } = {}): SpaceOwnerStore {
   let owners = new Map<number, string>();
   let fingerprint = "";
   let revision = 0;
@@ -65,13 +67,30 @@ export function createSpaceOwnerStore({ filePath = defaultPath } = {}): SpaceOwn
     get: (spaceId) => owners.get(spaceId) ?? null,
     syncFromDisk,
     set(spaceId, agentId) {
-      if (!Number.isSafeInteger(spaceId) || spaceId < 0) throw new Error("Invalid space ID");
+      if (!Number.isSafeInteger(spaceId) || spaceId < 0) {
+        throw new Error("Invalid space ID");
+      }
       syncFromDisk();
-      if ((owners.get(spaceId) ?? null) === agentId) return;
+      if ((owners.get(spaceId) ?? null) === agentId) {
+        return;
+      }
       const next = new Map(owners);
-      if (agentId === null) next.delete(spaceId);
-      else next.set(spaceId, agentId);
+      if (agentId === null) {
+        next.delete(spaceId);
+      } else {
+        next.set(spaceId, agentId);
+      }
       persist(next);
+    },
+    removeAgent(agentId) {
+      if (!agentId.trim()) {
+        return;
+      }
+      syncFromDisk();
+      const next = new Map([...owners].filter(([, owner]) => owner !== agentId));
+      if (next.size !== owners.size) {
+        persist(next);
+      }
     },
     prune(liveSpaceIds) {
       syncFromDisk();

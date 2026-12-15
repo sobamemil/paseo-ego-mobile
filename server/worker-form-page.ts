@@ -8,15 +8,15 @@ export const pageFormCore = String.raw`
     "hidden", "checkbox", "radio", "button", "submit", "reset",
     "file", "image", "range", "color",
   ]);
-  const LOGIN_HINT_RE = /login|log[\s_-]?in|signin|sign[\s_-]?in|auth|oauth|session|verify|2fa|mfa|passcode|로그인|인증/i;
-  const SIGNUP_HINT_RE = /create[\s_-]?account|sign[\s_-]?up|signup|register|join|회원가입|계정\s*만들기/i;
-  const OTP_HINT_RE = /otp|totp|2fa|mfa|verification|passcode|인증코드|인증번호|보안코드/i;
-  const EMAIL_HINT_RE = /e-?mail|이메일/i;
-  const USERNAME_HINT_RE = /user|login|account|acct|아이디|계정/i;
-  const OAUTH_VERB_RE = /(?:continue|sign\s*in|log\s*in|login|signin)\s+(?:with|using)\b|\b(?:sso|passkey|single\s+sign[\s_-]?on)\b|소셜\s*로그인|패스키|(?:구글|카카오|네이버|애플)(?:로|으로)\s*(?:로그인|계속|시작)|(?:google|apple|github|kakao|naver)\s*간편\s*로그인/i;
+  const LOGIN_HINT_RE = /login|log[\s_-]?in|signin|sign[\s_-]?in|auth|oauth|session|verify|2fa|mfa|passcode|password|passwort|mot\s*de\s*passe|contrase[nñ]a|senha|로그인|인증|비밀번호|ログイン|サインイン|認証|パスワード|登录|登入|验证|驗證|密码|密碼|anmelden|einloggen|connexion|se\s+connecter|iniciar\s*sesi[oó]n|entrar|acceder/i;
+  const SIGNUP_HINT_RE = /create[\s_-]?account|sign[\s_-]?up|signup|register|join|회원가입|계정\s*만들기|新規登録|アカウント作成|注册|註冊|创建账户|創建帳戶|registrieren|konto\s*erstellen|inscription|cr[eé]er\s*un\s*compte|registrarse|crear\s*cuenta|criar\s*conta/i;
+  const OTP_HINT_RE = /otp|totp|2fa|mfa|verification|passcode|인증코드|인증번호|보안코드|確認コード|認証コード|ワンタイム|验证码|驗證碼|动态码|動態碼|best[aä]tigungscode|code\s*de\s*v[eé]rification|c[oó]digo\s*de\s*verificaci[oó]n|c[oó]digo\s*de\s*verifica[cç][aã]o/i;
+  const EMAIL_HINT_RE = /e-?mail|이메일|メール|邮箱|郵箱|电邮|電郵|correo|courriel/i;
+  const USERNAME_HINT_RE = /user|login|account|acct|아이디|계정|ユーザー|ユーザ|アカウント|用户名|用戶名|账号|帳號|benutzer|utilisateur|usuario|usu[aá]rio/i;
+  const OAUTH_VERB_RE = /(?:continue|sign\s*in|log\s*in|login|signin)\s+(?:with|using)\b|\b(?:sso|passkey|single\s+sign[\s_-]?on)\b|소셜\s*로그인|패스키|(?:구글|카카오|네이버|애플)(?:로|으로)\s*(?:로그인|계속|시작)|(?:google|apple|github|kakao|naver)\s*간편\s*로그인|(?:google|apple|github|microsoft|line|yahoo)\s*で(?:ログイン|サインイン|続行)|使用\s*(?:google|apple|github|wechat|weixin|qq|微信)\s*(?:登录|登入|继续|繼續)|mit\s+(?:google|apple|github|microsoft)\s+anmelden|continuer\s+avec|se\s+connecter\s+avec|iniciar\s+sesi[oó]n\s+con|continuar\s+con|entrar\s+com/i;
   const CAPTCHA_HINT_RE = /captcha|turnstile|recaptcha|hcaptcha/i;
-  const TOGGLE_BUTTON_RE = /show|hide|toggle|reveal|clear|비밀번호\s*보기|가리기/i;
-  const SUBMIT_BUTTON_RE = /sign\s*in|log\s*in|login|signin|continue|next|submit|verify|confirm|로그인|다음|계속|확인|인증/i;
+  const TOGGLE_BUTTON_RE = /show|hide|toggle|reveal|clear|비밀번호\s*보기|가리기|パスワードを?(?:表示|非表示)|显示密码|隐藏密码|顯示密碼|隱藏密碼|passwort\s*(?:anzeigen|verbergen)|afficher\s*(?:le\s*)?mot\s*de\s*passe|masquer|mostrar\s*contrase[nñ]a|ocultar|mostrar\s*senha/i;
+  const SUBMIT_BUTTON_RE = /sign\s*in|log\s*in|login|signin|continue|next|submit|verify|confirm|로그인|다음|계속|확인|인증|ログイン|サインイン|次へ|認証|確認|登录|登入|下一步|验证|驗證|确认|確認|anmelden|weiter|connexion|suivant|iniciar\s*sesi[oó]n|siguiente|entrar|continuar|avan[cç]ar/i;
   const NUMERIC_PATTERN_RE = /^(?:\^)?(?:\[0-9\]|\\d)(?:\{[0-9,]+\}|[*+])?(?:\$)?$/;
   const MAX_FIELDS = 6;
   const MAX_LABEL_CHARS = 48;
@@ -116,7 +116,7 @@ export const pageFormCore = String.raw`
     const tag = String(element.tagName || "").toUpperCase();
     if (tag === "INPUT") {
       const caption = readAttr(element, "value") || (typeof element.value === "string" ? element.value : "");
-      return truncateCodePoints(caption || "Submit", MAX_SUBMIT_CHARS);
+      return truncateCodePoints(caption, MAX_SUBMIT_CHARS);
     }
     const label = elementText(element) || readAttr(element, "aria-label");
     return truncateCodePoints(label, MAX_SUBMIT_CHARS);
@@ -217,14 +217,6 @@ export const pageFormCore = String.raw`
       return "numeric";
     }
     return "text";
-  }
-
-  function fallbackLabelForKind(kind) {
-    if (kind === "password") return "Password";
-    if (kind === "otp") return "Verification code";
-    if (kind === "email") return "Email";
-    if (kind === "username") return "Username";
-    return "Field";
   }
 
   function hashSignature(input) {
@@ -368,11 +360,14 @@ export const pageFormCore = String.raw`
         const field = {
           id: "ego-field-" + index,
           kind,
-          label: extractedLabel || fallbackLabelForKind(kind),
+          label: extractedLabel,
           placeholder,
           autocomplete,
           hasValue: readHasValue(el),
         };
+        if (!extractedLabel) {
+          field.fallbackKind = kind;
+        }
         if (kind === "otp") {
           field.inputMode = detectOtpInputMode(el);
         }
@@ -401,7 +396,7 @@ export const pageFormCore = String.raw`
 
       const sigInput = [
         origin, pathname, isAuthForm ? "1" : "0",
-        ...fields.map((f) => f.kind + ":" + f.label.toLowerCase()),
+        ...fields.map((f) => f.kind + ":" + (f.label || f.fallbackKind || f.kind).toLowerCase()),
       ].join("\n");
 
       const candidate = {

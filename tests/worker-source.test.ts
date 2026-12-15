@@ -5,12 +5,12 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sleep, spawnFakeWorker, waitFor, type WorkerEvent } from "./worker-harness";
-import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "./worker-source";
+import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "../server/worker-source";
 
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.equal(WORKER_SCRIPT_VERSION, 5);
+  assert.equal(WORKER_SCRIPT_VERSION, 6);
   assert.ok(script.length > 1000);
   // Stream settle uses event-driven one-shot setTimeout, never permanent setInterval polling.
   assert.equal(/settleTimer\s*=\s*setInterval/.test(script), false);
@@ -1222,4 +1222,182 @@ test("focusExpression scrolls editable elements into center view and ignores non
     { tagName: "INPUT", type: "PASSWORD", opts: { block: "center", inline: "nearest", behavior: "instant" } },
     { tagName: "TEXTAREA", type: "", opts: { block: "center", inline: "nearest", behavior: "instant" } },
   ]);
+});
+
+test("POST /cdp enforces method allowlist and returns 403 for disallowed methods", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  const forbidden = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "t1",
+    method: "Runtime.evaluate",
+    params: { expression: "document.cookie" },
+  });
+  assert.equal(forbidden.status, 403);
+  assert.deepEqual(forbidden.body, { error: "cdp_method_forbidden" });
+
+  const forbiddenNetwork = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "t1",
+    method: "Network.getAllCookies",
+    params: {},
+  });
+  assert.equal(forbiddenNetwork.status, 403);
+
+  const allowed = await worker.request("POST", "/cdp", {
+    spaceId: 1,
+    targetId: "t1",
+    method: "Page.reload",
+    params: { ignoreCache: false },
+  });
+  assert.equal(allowed.status, 200);
+});
+
+test("readBody rejects oversized payloads (>256 KB) with 413 and invalid JSON with 400 across routes", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  const oversized = JSON.stringify({ spaceId: 1, name: "a".repeat(260 * 1024) });
+  const bigResp = await fetch(worker.base + "/space/create", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + worker.token, "Content-Type": "application/json" },
+    body: oversized,
+  });
+  assert.equal(bigResp.status, 413);
+
+  for (const route of ["/space/create", "/cdp", "/form/submit"]) {
+    const badJson = await fetch(worker.base + route, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + worker.token, "Content-Type": "application/json" },
+      body: "{bad",
+    });
+    assert.equal(badJson.status, 400, route);
+  }
+});
+
+test("Bearer authentication uses constant-time check and rejects empty or wrong tokens", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  for (const header of ["", "Bearer ", "Bearer wrong", "Basic " + worker.token]) {
+    const resp = await fetch(worker.base + "/ping", {
+      headers: header ? { Authorization: header } : {},
+    });
+    assert.equal(resp.status, 401);
+  }
+  assert.equal((await worker.request("GET", "/ping")).status, 200);
+});
+
+test("POST /space/create accepts spaceId 0 and GET /profiles lists profiles without exposing IDs for unnamed profiles", async (t) => {
+  const worker = await spawnFakeWorker({ createSpaceId: 0 });
+  t.after(() => worker.dispose());
+
+  const created = await worker.request("POST", "/space/create", { name: "zero-space" });
+  assert.equal(created.status, 200);
+  assert.equal((created.body as { space: { id: number } }).space.id, 0);
+
+  const profiles = await worker.request("GET", "/profiles");
+  assert.equal(profiles.status, 200);
+  assert.deepEqual(profiles.body, {
+    profiles: [
+      { id: "prof-1", name: "Work Profile" },
+      { id: "Profile 9", name: "" },
+      { id: "Profile 10", name: "" },
+    ],
+  });
+});
+
+test("form submit uses Runtime.callFunctionOn structured arguments instead of Runtime.evaluate value concatenation", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.setPage("hn-login");
+  const inspected = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const signature = (inspected.body as { form: { signature: string } }).form.signature;
+  const secretValue = "CALL_FUNCTION_ON_SECRET_123";
+  const evalCountBefore = worker.count("Runtime.evaluate");
+
+  const submitted = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature,
+    values: [
+      { id: "ego-field-0", value: "alice" },
+      { id: "ego-field-1", value: secretValue },
+    ],
+    submit: true,
+  });
+  assert.equal(submitted.status, 200);
+  assert.equal((submitted.body as { ok: boolean }).ok, true);
+
+  const calls = worker.calls();
+  const callFunctionCalls = calls.filter((call) => call.method === "Runtime.callFunctionOn");
+  assert.ok(callFunctionCalls.length >= 2, "fill and submit both use Runtime.callFunctionOn");
+  const fillCall = callFunctionCalls[0];
+  assert.equal(JSON.stringify(fillCall.params?.arguments).includes(secretValue), true);
+  assert.equal(String(fillCall.params?.functionDeclaration).includes(secretValue), false);
+
+  const newEvalCalls = calls.slice(evalCountBefore).filter((call) => call.method === "Runtime.evaluate");
+  for (const evalCall of newEvalCalls) {
+    assert.equal(JSON.stringify(evalCall.params).includes(secretValue), false);
+  }
+});
+
+test("multilingual auth forms and unlabeled fallbackKind are recognized cleanly", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  for (const [scenario, expectedSubmit] of [
+    ["ja-login", "次へ"],
+    ["zh-login", "下一步"],
+    ["eu-login", "Anmelden"],
+  ] as const) {
+    await worker.setPage(scenario);
+    const resp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+    assert.equal(resp.status, 200);
+    const form = (resp.body as {
+      form: { isAuthForm: boolean; submitLabel: string | null; fields: Array<{ kind: string }> } | null;
+    }).form;
+    assert.ok(form, scenario);
+    assert.equal(form.isAuthForm, true, scenario);
+    assert.equal(form.submitLabel, expectedSubmit, scenario);
+  }
+
+  await worker.setPage("unlabeled-login");
+  const unlabeledResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const unlabeledForm = (unlabeledResp.body as {
+    form: {
+      isAuthForm: boolean;
+      submitLabel: string | null;
+      fields: Array<{ kind: string; label: string; fallbackKind?: string }>;
+    } | null;
+  }).form;
+  assert.ok(unlabeledForm);
+  assert.equal(unlabeledForm.isAuthForm, true);
+  assert.equal(unlabeledForm.submitLabel, null);
+  assert.equal(unlabeledForm.fields[0].label, "");
+  assert.equal(unlabeledForm.fields[0].fallbackKind, "email");
+  assert.equal(unlabeledForm.fields[1].label, "");
+  assert.equal(unlabeledForm.fields[1].fallbackKind, "password");
+});
+
+test("passive /spaces?passive=1 and /heartbeat do not prevent idle exit when no active work remains", { timeout: 10000 }, async (t) => {
+  const worker = await spawnFakeWorker({ idleTimeoutMs: 250 });
+  t.after(() => worker.dispose());
+
+  let exited = false;
+  worker.child.once("exit", () => {
+    exited = true;
+  });
+
+  // Poll passively and send heartbeat across 1s; idle timeout should still expire cleanly.
+  for (let i = 0; i < 4; i += 1) {
+    await sleep(150);
+    if (exited) break;
+    await worker.request("GET", "/spaces?passive=1").catch(() => {});
+    await worker.request("POST", "/heartbeat").catch(() => {});
+  }
+
+  await waitFor(() => exited, 7000, "worker idle exit despite passive polling and heartbeat");
 });

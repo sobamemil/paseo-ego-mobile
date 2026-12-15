@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildWorkerScript } from "./worker-source";
+import { buildWorkerScript } from "../server/worker-source";
 
 const script = buildWorkerScript();
 
@@ -83,7 +83,13 @@ export async function waitFor(
   }
 }
 
-function fakeEgoPreamble(configPath: string, workerPath: string, callsPath: string): string {
+function fakeEgoPreamble(
+  configPath: string,
+  workerPath: string,
+  callsPath: string,
+  options: { createSpaceId?: number } = {},
+): string {
+  const createSpaceId = options.createSpaceId ?? 2;
   return `
 import { appendFileSync } from "node:fs";
 const callsPath = ${JSON.stringify(callsPath)};
@@ -96,6 +102,12 @@ let failingCdpMethod = null;
 let failingEgoMethod = null;
 let failingEgoRemaining = 0;
 let fakeSpaces = [{ id: 1, name: "space", ownership: "agent" }];
+let fakeProfiles = [
+  { id: "prof-1", name: "Work Profile" },
+  { id: "Profile 9", name: "" },
+  { id: "Profile 10", name: "   " },
+];
+let nextCreateSpaceId = ${JSON.stringify(createSpaceId)};
 let egoCalls = [];
 const heldMethods = new Set();
 const heldResponses = new Map();
@@ -529,6 +541,57 @@ function loadScenario(name) {
     ]);
     return;
   }
+  if (name === "ja-login") {
+    pageState.location = { href: "https://ja.example.test/", origin: "https://ja.example.test", pathname: "/" };
+    pageState.title = "アカウント";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        makeEl("input", { type: "text", placeholder: "ユーザー名" }),
+        makeEl("input", { type: "password", placeholder: "パスワード" }),
+        makeEl("input", { type: "text", placeholder: "確認コード" }),
+        makeEl("button", { type: "submit", textContent: "次へ" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "zh-login") {
+    pageState.location = { href: "https://zh.example.test/", origin: "https://zh.example.test", pathname: "/" };
+    pageState.title = "统一登录";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        makeEl("input", { type: "text", placeholder: "用户名" }),
+        makeEl("input", { type: "password", placeholder: "密码" }),
+        makeEl("input", { type: "text", placeholder: "驗證碼" }),
+        makeEl("button", { type: "submit", textContent: "下一步" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "eu-login") {
+    pageState.location = { href: "https://eu.example.test/", origin: "https://eu.example.test", pathname: "/" };
+    pageState.title = "Anmelden";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        makeEl("input", { type: "email", placeholder: "Correo" }),
+        makeEl("input", { type: "password", placeholder: "Passwort" }),
+        makeEl("button", { type: "button", textContent: "Passwort anzeigen" }),
+        makeEl("button", { type: "submit", textContent: "Anmelden" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "unlabeled-login") {
+    pageState.location = { href: "https://plain.example.test/auth", origin: "https://plain.example.test", pathname: "/auth" };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        makeEl("input", { type: "email" }),
+        makeEl("input", { type: "password" }),
+        makeEl("input", { type: "submit" }),
+      ]),
+    ]);
+    return;
+  }
   pageState.location = { href: "https://example.test/", origin: "https://example.test", pathname: "/" };
   pageState.title = "Tab";
   pageState.body = makeEl("body", {}, []);
@@ -602,7 +665,8 @@ globalThis.ego = {
     return { ok: true };
   },
   async getBrowserVersion() { return { currentVersion: "0.6.5" }; },
-  async createTaskSpace(name) { return { id: 2, name: String(name) }; },
+  async createTaskSpace(name) { return { id: nextCreateSpaceId, name: String(name) }; },
+  async listProfiles() { return { profiles: fakeProfiles }; },
   async createTab(url) { return { targetId: "t2", url: url || "" }; },
   async closeTaskSpace() { return {}; },
   async setAgentTaskState() {},
@@ -647,6 +711,35 @@ globalThis.ego = {
           && pageState.location.pathname === "/signin") {
         pageState.location = { href: "https://spa.example.test/home", origin: "https://spa.example.test", pathname: "/home" };
         pageState.body = makeEl("body", {}, []);
+      } else if (msg.method === "Runtime.evaluate" && msg.params.expression === "globalThis") {
+        result = { result: { type: "object", objectId: "global-1" } };
+      } else if (msg.method === "Runtime.releaseObject") {
+        result = {};
+      } else if (msg.method === "Runtime.callFunctionOn") {
+        const evalFn = Function(
+          "document", "location", "getComputedStyle", "HTMLInputElement", "Event", "InputEvent",
+          "return (" + msg.params.functionDeclaration + ")",
+        );
+        const doc = {
+          body: pageState.body,
+          documentElement: pageState.body,
+          title: pageState.title,
+          cookie: pageState.cookie,
+          get activeElement() { return pageState.activeElement; },
+          getElementById(id) { return findElementById(pageState.body, id); },
+        };
+        const fn = evalFn(
+          doc,
+          pageState.location,
+          (el) => (el && el.style) || { display: "block", visibility: "visible" },
+          FakeHTMLInputElement,
+          FakeEvent,
+          FakeInputEvent,
+        );
+        const args = Array.isArray(msg.params.arguments)
+          ? msg.params.arguments.map((entry) => entry && entry.value)
+          : [];
+        result = { result: { value: fn(...args) } };
       } else if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("selectPrimaryForm")) {
         const evalForm = Function(
           "document", "location", "getComputedStyle", "HTMLInputElement", "Event", "InputEvent",
@@ -764,7 +857,12 @@ await import(${JSON.stringify("file://" + workerPath)});
 `;
 }
 
-export async function spawnFakeWorker(): Promise<FakeWorker> {
+export interface SpawnFakeWorkerOptions {
+  readonly idleTimeoutMs?: number;
+  readonly createSpaceId?: number;
+}
+
+export async function spawnFakeWorker(options: SpawnFakeWorkerOptions = {}): Promise<FakeWorker> {
   const dir = mkdtempSync(join(tmpdir(), "ego-worker-behavior-"));
   const workerPath = join(dir, "worker.mjs");
   const configPath = join(dir, "config.json");
@@ -773,9 +871,15 @@ export async function spawnFakeWorker(): Promise<FakeWorker> {
   const token = "test-token";
   writeFileSync(workerPath, script);
   writeFileSync(configPath, JSON.stringify({
-    token, host: "127.0.0.1", readyPath, parentPid: 0, idleTimeoutMs: 90_000,
+    token,
+    host: "127.0.0.1",
+    readyPath,
+    parentPid: 0,
+    idleTimeoutMs: options.idleTimeoutMs ?? 90_000,
   }));
-  const preamble = fakeEgoPreamble(configPath, workerPath, callsPath);
+  const preamble = fakeEgoPreamble(configPath, workerPath, callsPath, {
+    createSpaceId: options.createSpaceId,
+  });
   const child = spawn(process.execPath, ["--input-type=module", "-e", preamble], {
     stdio: ["pipe", "pipe", "pipe"],
   });

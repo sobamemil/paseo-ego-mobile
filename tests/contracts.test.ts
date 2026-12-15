@@ -11,8 +11,9 @@ import {
   egoFormInspectRpc,
   egoFormSubmitRpc,
   egoNavigateRpc,
+  egoProfilesListRpc,
   normalizeNavigationUrl,
-} from "./contracts";
+} from "../shared/contracts";
 
 const examples = [
   ["example.test", "https://example.test/"],
@@ -328,5 +329,44 @@ test("emulation input validates optional mobile width and height bounds", () => 
   assert.equal(
     egoEmulationRpc.input.safeParse({ spaceId: 1, targetId: "t1", preset: "mobile", width: 390, height: 2401 }).success,
     false,
+  );
+});
+
+test("searchEngineUrl overrides default search URL and egoProfilesListRpc parses profiles", () => {
+  const custom = normalizeNavigationUrl("paseo docs", "https://duckduckgo.com/?q={query}");
+  assert.deepEqual(custom, { ok: true, url: "https://duckduckgo.com/?q=paseo%20docs" });
+
+  const invalid = normalizeNavigationUrl("javascript:alert(1)");
+  assert.deepEqual(invalid, { ok: false, reason: "invalid_scheme" });
+
+  const profiles = egoProfilesListRpc.output.parse({
+    available: true,
+    profiles: [{ id: "p1", name: "Work" }],
+  });
+  assert.equal(profiles.available, true);
+  assert.equal(profiles.profiles[0].name, "Work");
+
+  const withFallback = EgoFormFieldKindSchema.parse("otp");
+  assert.equal(withFallback, "otp");
+  const snapshot = EgoFormSnapshotSchema.parse({
+    signature: "f1:xyz",
+    isAuthForm: true,
+    fields: [{
+      id: "ego-field-0",
+      kind: "password",
+      label: "",
+      fallbackKind: "password",
+      placeholder: null,
+      autocomplete: null,
+      hasValue: false,
+    }],
+    submitLabel: null,
+    hasOAuthOrCaptcha: false,
+  });
+  assert.equal(snapshot.fields[0].fallbackKind, "password");
+
+  assert.equal(
+    EgoInputEventSchema.safeParse({ kind: "wheel", deltaX: 0, deltaY: 120, x: 100, y: 200 }).success,
+    true,
   );
 });

@@ -10,7 +10,7 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 5;
+export const WORKER_SCRIPT_VERSION = 6;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
@@ -41,8 +41,31 @@ const CDP_TIMEOUT_MS = 15000;
 const SETTLE_FIRST_MS = 180;
 const SETTLE_AFTER_FRAME_MS = 240;
 const NUDGE_CAPTURE_MS = 80;
+const MAX_BODY_BYTES = 256 * 1024;
+
+const ALLOWED_CDP_METHODS = new Set([
+  "Page.navigate",
+  "Page.getNavigationHistory",
+  "Page.navigateToHistoryEntry",
+  "Page.reload",
+  "Input.dispatchMouseEvent",
+  "Input.insertText",
+  "Input.dispatchKeyEvent",
+  "Page.handleJavaScriptDialog",
+  "Emulation.setDeviceMetricsOverride",
+  "Emulation.clearDeviceMetricsOverride",
+]);
+
+class BodyTooLargeError extends Error {
+  constructor() { super("payload_too_large"); }
+}
+
+class InvalidJsonError extends Error {
+  constructor() { super("invalid_json"); }
+}
 
 async function main() {
+  const crypto = await import("node:crypto");
   const fs = await import("node:fs/promises");
   const http = await import("node:http");
 
@@ -51,13 +74,17 @@ async function main() {
     process.stderr.write("ego-mobile worker: ego API missing\n");
     process.exit(1);
   }
-  const configPath = globalThis.__EGO_MOBILE_CONFIG;
+  const configPath = process.env.EGO_MOBILE_CONFIG || globalThis.__EGO_MOBILE_CONFIG;
   if (!configPath) {
-    process.stderr.write("ego-mobile worker: __EGO_MOBILE_CONFIG missing\n");
+    process.stderr.write("ego-mobile worker: EGO_MOBILE_CONFIG missing\n");
     process.exit(1);
   }
   const config = JSON.parse(await fs.readFile(configPath, "utf8"));
   const token = String(config.token || "");
+  if (!token) {
+    process.stderr.write("ego-mobile worker: token missing\n");
+    process.exit(1);
+  }
   const host = String(config.host || "127.0.0.1");
   const readyPath = String(config.readyPath || "");
   const parentPid = Number(config.parentPid || 0);
@@ -108,6 +135,7 @@ ${cdpSource}
   const originalOwnerships = new Map();
   const peekingSpaces = new Set();
   const activeEmulations = new Map();
+  let knownWaitingSpaces = false;
 
   async function resolveTargetSessionInfoUnlocked(spaceId, targetId, timeoutMs) {
     const stream = streams.get(spaceId + ":" + targetId);
@@ -175,17 +203,46 @@ ${streamSource}
     res.end(body);
   }
 
+  function isAuthorized(headerValue) {
+    if (!token || typeof headerValue !== "string") return false;
+    const expected = "Bearer " + token;
+    const actualBuf = Buffer.from(headerValue, "utf8");
+    const expectedBuf = Buffer.from(expected, "utf8");
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  }
+
   function readBody(req) {
     return new Promise((resolve, reject) => {
       const chunks = [];
-      req.on("data", (chunk) => chunks.push(chunk));
+      let totalBytes = 0;
+      let settled = false;
+      req.on("data", (chunk) => {
+        if (settled) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          settled = true;
+          req.pause();
+          reject(new BodyTooLargeError());
+          return;
+        }
+        chunks.push(chunk);
+      });
       req.on("end", () => {
+        if (settled) return;
+        settled = true;
         try {
           const text = Buffer.concat(chunks).toString("utf8");
           resolve(text ? JSON.parse(text) : {});
-        } catch (err) { reject(err); }
+        } catch {
+          reject(new InvalidJsonError());
+        }
       });
-      req.on("error", reject);
+      req.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
     });
   }
 
@@ -193,15 +250,18 @@ ${streamSource}
 
   const server = http.createServer(async (req, res) => {
     try {
-      lastActivity = Date.now();
       const url = new URL(req.url || "/", "http://" + host);
-      const auth = String(req.headers.authorization || "");
-      if (auth !== "Bearer " + token) {
+      if (!isAuthorized(req.headers.authorization)) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
       const method = req.method || "GET";
       const pathname = url.pathname;
+      const isPassivePoll = method === "GET" && pathname === "/spaces" && url.searchParams.get("passive") === "1";
+      const isHeartbeat = method === "POST" && pathname === "/heartbeat";
+      if (!isPassivePoll && !isHeartbeat) {
+        lastActivity = Date.now();
+      }
 
       if (method === "GET" && pathname === "/ping") {
         sendJson(res, 200, { ok: true, nodeVersion: process.version, pid: process.pid });
@@ -220,8 +280,7 @@ ${streamSource}
       }
 ${spaceRoutes}
       if (method === "POST" && pathname === "/input/tap") {
-        let body;
-        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        const body = await readBody(req);
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           sendJson(res, 400, { error: "invalid tap" });
           return;
@@ -255,8 +314,7 @@ ${spaceRoutes}
         return;
       }
       if (method === "POST" && pathname === "/input/focus") {
-        let body;
-        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        const body = await readBody(req);
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           sendJson(res, 400, { error: "invalid focus probe" });
           return;
@@ -280,8 +338,7 @@ ${spaceRoutes}
         return;
       }
       if (method === "POST" && pathname === "/input/text-delta") {
-        let body;
-        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        const body = await readBody(req);
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           sendJson(res, 400, { error: "invalid text delta" });
           return;
@@ -338,7 +395,13 @@ ${targetRoutes}
       sendJson(res, 404, { error: "not found" });
     } catch (err) {
       try {
-        sendJson(res, 500, { error: String((err && err.message) || err) });
+        if (err instanceof BodyTooLargeError) {
+          sendJson(res, 413, { error: "payload_too_large" });
+        } else if (err instanceof InvalidJsonError) {
+          sendJson(res, 400, { error: "invalid_json" });
+        } else {
+          sendJson(res, 500, { error: String((err && err.message) || err) });
+        }
       } catch {}
     }
   });
@@ -351,21 +414,27 @@ ${targetRoutes}
   const address = server.address();
   const port = address && typeof address === "object" ? address.port : 0;
 
-  // Atomic ready file (0600 handled by the manager via umask-safe write here).
+  // Atomic ready file with randomUUID temp file and owner-only permissions.
   if (readyPath) {
     const info = await ego.getBrowserVersion();
-    const tmp = readyPath + ".tmp";
-    await fs.writeFile(tmp, JSON.stringify({
-      port,
-      pid: process.pid,
-      nodeVersion: process.version,
-      version: String((info && info.currentVersion) || ""),
-    }), { mode: 0o600 });
-    await fs.rename(tmp, readyPath);
+    const tmp = readyPath + "." + crypto.randomUUID() + ".tmp";
+    try {
+      await fs.writeFile(tmp, JSON.stringify({
+        port,
+        pid: process.pid,
+        nodeVersion: process.version,
+        version: String((info && info.currentVersion) || ""),
+      }), { flag: "wx", mode: 0o600 });
+      await fs.chmod(tmp, 0o600).catch(() => {});
+      await fs.rename(tmp, readyPath);
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+    }
   }
 
   // Orphan-proof watchdog (G6): parent liveness plus idle timeout.
-  const watchdog = setInterval(() => {
+  let watchdogChecking = false;
+  const watchdog = setInterval(async () => {
     if (parentPid > 0) {
       try {
         process.kill(parentPid, 0);
@@ -378,11 +447,30 @@ ${targetRoutes}
         }
       }
     }
+    if (watchdogChecking) return;
     if (Date.now() - lastActivity > idleTimeoutMs) {
-      clearInterval(watchdog);
-      for (const key of [...streams.keys()]) void stopStream(key);
-      server.close();
-      process.exit(0);
+      if (streams.size > 0 || originalOwnerships.size > 0) {
+        return;
+      }
+      watchdogChecking = true;
+      try {
+        const listed = await ego.listTaskSpaces().catch(() => null);
+        const spaces = Array.isArray(listed?.taskSpaces) ? listed.taskSpaces : null;
+        const hasWaiting = spaces
+          ? spaces.some((space) => space && space.ownership === "agentDelegatedToUser")
+          : knownWaitingSpaces;
+        if (hasWaiting || streams.size > 0 || originalOwnerships.size > 0) {
+          return;
+        }
+        if (Date.now() - lastActivity > idleTimeoutMs) {
+          clearInterval(watchdog);
+          for (const key of [...streams.keys()]) void stopStream(key);
+          server.close();
+          process.exit(0);
+        }
+      } finally {
+        watchdogChecking = false;
+      }
     }
   }, IDLE_CHECK_MS);
 

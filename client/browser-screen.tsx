@@ -16,8 +16,10 @@ import {
 import { BrowserHeader } from "./browser-header";
 import { DialogOverlay } from "./dialog-overlay";
 import { InputBar } from "./input-bar";
+import type en from "./locales/en.json";
 import { messages } from "./messages";
 import { QuickFillCard, type QuickFillSubmitResult } from "./quick-fill-card";
+import { selectedSpaceTitle } from "./space-labels";
 import { SpacesList } from "./spaces-list";
 import { TabsModal } from "./tabs-modal";
 import { useKeyboardInset } from "./use-keyboard-inset";
@@ -33,6 +35,19 @@ const COMPACT_STREAM_MAX_HEIGHT = 1100;
 const DESKTOP_STREAM_MAX_WIDTH = 1280;
 const DESKTOP_STREAM_MAX_HEIGHT = 900;
 
+const NAVIGATION_ERROR_KEYS: Readonly<Record<string, keyof typeof en>> = {
+  invalid_scheme: "navInvalidScheme",
+  invalid_url: "navInvalidUrl",
+  userinfo_forbidden: "navUserinfoForbidden",
+  invalid_host_encoding: "navInvalidHostEncoding",
+  invalid_ipv4: "navInvalidIpv4",
+  invalid_input: "navInvalidInput",
+  control_lease_required: "navControlLeaseRequired",
+  target_id_required: "navTargetIdRequired",
+  url_required: "navUrlRequired",
+  no_history_entry: "navNoHistoryEntry",
+};
+
 function useAction(initialBusy: boolean) {
   const [busy, setBusy] = useState(initialBusy);
   const toast = useToast();
@@ -47,7 +62,11 @@ function useAction(initialBusy: boolean) {
   return { busy, run };
 }
 
-export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
+type BrowserScreenProps = PluginScreenProps & {
+  onTitleChange?: (title: string | null) => void;
+};
+
+export function BrowserScreen({ theme, layout, params, onTitleChange }: BrowserScreenProps) {
   const { t } = useTranslation(messages);
   const { busy, run } = useAction(false);
   const status = useRpc(egoStatusRpc);
@@ -70,6 +89,10 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
     });
     return () => { lifecycle.cancelled = true; };
   }, [status]);
+
+  const title = selectedSpaceTitle(summary, spaceId);
+  useEffect(() => { onTitleChange?.(title); }, [onTitleChange, title]);
+  useEffect(() => () => onTitleChange?.(null), [onTitleChange]);
 
   const lastParamsKeyRef = useRef<string | null>(null);
   const paramSpaceId = params?.spaceId;
@@ -159,6 +182,9 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   const [updatedNoticeSignature, setUpdatedNoticeSignature] = useState<string | null>(null);
 
   const latestTap = useRef(0);
+  const controlledRef = useRef(false);
+  controlledRef.current = controlled;
+  const releaseStartedRef = useRef(false);
   const initialModeRef = useRef(initialMode);
   initialModeRef.current = initialMode;
   const activeTargetRef = useRef<string | null>(null);
@@ -204,7 +230,16 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     const lifecycle = { cancelled: false };
     void run(async () => {
       const taken = await control({ spaceId, action: "take" });
-      if (lifecycle.cancelled || !taken.ok) { return; }
+      if (!taken.ok) { return; }
+      if (lifecycle.cancelled) {
+        if (!releaseStartedRef.current) {
+          releaseStartedRef.current = true;
+          void control({ spaceId, action: "release" }).catch(() => {});
+        }
+        return;
+      }
+      releaseStartedRef.current = false;
+      controlledRef.current = true;
       setControlled(true);
       const result = await listTabs({ spaceId });
       if (lifecycle.cancelled) { return; }
@@ -236,7 +271,15 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
       }
       setTarget(nextTarget);
     });
-    return () => { lifecycle.cancelled = true; latestTap.current += 1; };
+    return () => {
+      lifecycle.cancelled = true;
+      latestTap.current += 1;
+      if (controlledRef.current && !releaseStartedRef.current) {
+        controlledRef.current = false;
+        releaseStartedRef.current = true;
+        void control({ spaceId, action: "release" }).catch(() => {});
+      }
+    };
   }, [control, inspectForm, listTabs, run, spaceId]);
 
   function tabAction(action: "create" | "activate" | "close", tab?: EgoTab) {
@@ -285,7 +328,10 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     setFocusResetSeq((value) => value + 1);
     void run(async () => {
       const result = await navigate({ spaceId, targetId, action, url });
-      if (!result.ok) { toast.error(result.reason || t("streamError")); }
+      if (!result.ok) {
+        const key = result.reason ? NAVIGATION_ERROR_KEYS[result.reason] : undefined;
+        toast.error(key ? t(key) : t("navigationFailed"));
+      }
     });
   }
 
@@ -338,14 +384,24 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
       <BrowserHeader theme={theme} title={page?.title ?? ""} url={page?.url ?? ""}
         tabCount={tabs.length} controlled={controlled} busy={busy}
         showModeToggle={showModeToggle} mode={activeMode} onModeChange={handleModeChange}
-        onBack={() => onBack(controlled)} onTabs={() => setShowTabs(true)}
+        onBack={() => onBack(false)} onTabs={() => setShowTabs(true)}
         onDone={() => void run(async () => {
-          const result = await control({ spaceId, action: "release", releaseMode: "hand_to_agent" });
-          if (result.ok) {
-            latestTap.current += 1;
-            setFocus(null);
-            setControlled(false);
-            onBack(false);
+          if (releaseStartedRef.current) { return; }
+          releaseStartedRef.current = true;
+          try {
+            const result = await control({ spaceId, action: "release", releaseMode: "hand_to_agent" });
+            if (result.ok) {
+              latestTap.current += 1;
+              setFocus(null);
+              controlledRef.current = false;
+              setControlled(false);
+              onBack(false);
+              return;
+            }
+            releaseStartedRef.current = false;
+          } catch (error) {
+            releaseStartedRef.current = false;
+            throw error;
           }
         })} />
 

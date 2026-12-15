@@ -13,13 +13,38 @@ import {
 export const formHelpersSource = String.raw`
   const FORM_PAGE_CORE = ${JSON.stringify(pageFormCore)};
   const FORM_INSPECT_EXPRESSION = "(() => {" + FORM_PAGE_CORE + ${JSON.stringify(formInspectBody)} + "})()";
-  const FORM_FILL_BATCH_PREFIX = "((payload) => {" + FORM_PAGE_CORE + ${JSON.stringify(formFillBatchBody)} + "})";
-  const FORM_FALLBACK_FOCUS_PREFIX = "((payload) => {" + FORM_PAGE_CORE + ${JSON.stringify(formFallbackFocusBody)} + "})";
-  const FORM_SUBMIT_PREFIX = "((payload) => {" + FORM_PAGE_CORE + ${JSON.stringify(formSubmitBody)} + "})";
+  const FORM_FILL_BATCH_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formFillBatchBody)} + "}";
+  const FORM_FALLBACK_FOCUS_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formFallbackFocusBody)} + "}";
+  const FORM_SUBMIT_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formSubmitBody)} + "}";
   const FORM_FIELD_KINDS = ["username", "email", "password", "otp", "text"];
   const FORM_SETTLE_POLL_MS = 150;
   const FORM_SETTLE_MAX_MS = 1800;
   const PEEK_CDP_TIMEOUT_MS = 4000;
+
+  async function resolveGlobalObjectId(spaceId, session) {
+    const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
+      expression: "globalThis",
+      returnByValue: false,
+      silent: true,
+    }, session).catch(() => null);
+    const objectId = evaluation?.result?.objectId;
+    return typeof objectId === "string" && objectId ? objectId : null;
+  }
+
+  async function releaseGlobalObjectId(spaceId, session, objectId) {
+    if (!objectId) return;
+    await sendCDP(spaceId, "Runtime.releaseObject", { objectId }, session, PEEK_CDP_TIMEOUT_MS).catch(() => {});
+  }
+
+  async function callFormFunction(spaceId, session, objectId, functionDeclaration, payload) {
+    return sendCDP(spaceId, "Runtime.callFunctionOn", {
+      objectId,
+      functionDeclaration,
+      arguments: [{ value: payload }],
+      returnByValue: true,
+      silent: true,
+    }, session);
+  }
 
   function clipCodePoints(text, limit) {
     let out = "";
@@ -42,7 +67,8 @@ export const formHelpersSource = String.raw`
       const id = typeof item.id === "string" ? clipCodePoints(item.id, 32) : "";
       const kind = FORM_FIELD_KINDS.includes(item.kind) ? item.kind : "text";
       const label = typeof item.label === "string" ? clipCodePoints(item.label, 48) : "";
-      if (!id || !label) continue;
+      const fallbackKind = FORM_FIELD_KINDS.includes(item.fallbackKind) ? item.fallbackKind : null;
+      if (!id || (!label && !fallbackKind)) continue;
       const normalized = {
         id,
         kind,
@@ -51,6 +77,9 @@ export const formHelpersSource = String.raw`
         autocomplete: typeof item.autocomplete === "string" && item.autocomplete ? clipCodePoints(item.autocomplete, 48) : null,
         hasValue: item.hasValue === true,
       };
+      if (fallbackKind) {
+        normalized.fallbackKind = fallbackKind;
+      }
       if (item.inputMode === "numeric" || item.inputMode === "text") {
         normalized.inputMode = item.inputMode;
       }
@@ -174,36 +203,28 @@ export const formHelpersSource = String.raw`
     }
 
     const nonEmptyValues = values.filter((entry) => entry.value.length > 0);
+    const needsFunctionCall = nonEmptyValues.length > 0 || submit;
+    const globalObjectId = needsFunctionCall ? await resolveGlobalObjectId(spaceId, session) : null;
+    if (needsFunctionCall && !globalObjectId) {
+      return {
+        status: 200,
+        body: { ok: false, submitted: false, reason: "form_submit_failed", form: currentForm, url: initialUrl },
+      };
+    }
+
     let lastFilledId = null;
-    if (nonEmptyValues.length > 0) {
-      const fillEval = await sendCDP(spaceId, "Runtime.evaluate", {
-        expression: FORM_FILL_BATCH_PREFIX + "(" + JSON.stringify({ signature, values: nonEmptyValues }) + ")",
-        returnByValue: true,
-        silent: true,
-      }, session);
-      const fillResult = fillEval?.result?.value;
-      if (!fillResult || !fillResult.ok) {
-        const [latestForm, latestUrl] = await Promise.all([
-          inspectForm(spaceId, session),
-          readPageUrl(spaceId, session),
-        ]);
-        return {
-          status: 200,
-          body: { ok: false, submitted: false, reason: "form_changed", form: latestForm, url: latestUrl },
-        };
-      }
-      lastFilledId = typeof fillResult.lastFilledId === "string" ? fillResult.lastFilledId : null;
-      const fallbackIds = Array.isArray(fillResult.fallbackIds) ? fillResult.fallbackIds : [];
-      for (const fallbackId of fallbackIds) {
-        const entry = nonEmptyValues.find((candidate) => candidate.id === fallbackId);
-        if (!entry) continue;
-        const focusEval = await sendCDP(spaceId, "Runtime.evaluate", {
-          expression: FORM_FALLBACK_FOCUS_PREFIX + "(" + JSON.stringify({ signature, id: fallbackId }) + ")",
-          returnByValue: true,
-          silent: true,
-        }, session);
-        const focusResult = focusEval?.result?.value;
-        if (!focusResult || !focusResult.ok) {
+    let didSubmit = false;
+    try {
+      if (nonEmptyValues.length > 0) {
+        const fillEval = await callFormFunction(
+          spaceId,
+          session,
+          globalObjectId,
+          FORM_FILL_BATCH_FUNCTION,
+          { signature, values: nonEmptyValues },
+        );
+        const fillResult = fillEval?.result?.value;
+        if (!fillResult || !fillResult.ok) {
           const [latestForm, latestUrl] = await Promise.all([
             inspectForm(spaceId, session),
             readPageUrl(spaceId, session),
@@ -213,45 +234,72 @@ export const formHelpersSource = String.raw`
             body: { ok: false, submitted: false, reason: "form_changed", form: latestForm, url: latestUrl },
           };
         }
-        if (focusResult.ready === true) {
-          await sendCDP(spaceId, "Input.insertText", { text: entry.value }, session);
+        lastFilledId = typeof fillResult.lastFilledId === "string" ? fillResult.lastFilledId : null;
+        const fallbackIds = Array.isArray(fillResult.fallbackIds) ? fillResult.fallbackIds : [];
+        for (const fallbackId of fallbackIds) {
+          const entry = nonEmptyValues.find((candidate) => candidate.id === fallbackId);
+          if (!entry) continue;
+          const focusEval = await callFormFunction(
+            spaceId,
+            session,
+            globalObjectId,
+            FORM_FALLBACK_FOCUS_FUNCTION,
+            { signature, id: fallbackId },
+          );
+          const focusResult = focusEval?.result?.value;
+          if (!focusResult || !focusResult.ok) {
+            const [latestForm, latestUrl] = await Promise.all([
+              inspectForm(spaceId, session),
+              readPageUrl(spaceId, session),
+            ]);
+            return {
+              status: 200,
+              body: { ok: false, submitted: false, reason: "form_changed", form: latestForm, url: latestUrl },
+            };
+          }
+          if (focusResult.ready === true) {
+            await sendCDP(spaceId, "Input.insertText", { text: entry.value }, session);
+          }
         }
       }
-    }
 
-    let didSubmit = false;
-    if (submit) {
-      let submitNavigated = false;
-      const submitEval = await sendCDP(spaceId, "Runtime.evaluate", {
-        expression: FORM_SUBMIT_PREFIX + "(" + JSON.stringify({ signature, lastFieldId: lastFilledId }) + ")",
-        returnByValue: true,
-        silent: true,
-      }, session).catch(() => {
-        submitNavigated = true;
-        return null;
-      });
-      const submitResult = submitEval?.result?.value;
-      if (!submitNavigated && submitResult && submitResult.reason === "form_changed") {
-        const [latestForm, latestUrl] = await Promise.all([
-          inspectForm(spaceId, session),
-          readPageUrl(spaceId, session),
-        ]);
-        return {
-          status: 200,
-          body: { ok: false, submitted: false, reason: "form_changed", form: latestForm, url: latestUrl },
-        };
+      if (submit) {
+        let submitNavigated = false;
+        const submitEval = await callFormFunction(
+          spaceId,
+          session,
+          globalObjectId,
+          FORM_SUBMIT_FUNCTION,
+          { signature, lastFieldId: lastFilledId },
+        ).catch(() => {
+          submitNavigated = true;
+          return null;
+        });
+        const submitResult = submitEval?.result?.value;
+        if (!submitNavigated && submitResult && submitResult.reason === "form_changed") {
+          const [latestForm, latestUrl] = await Promise.all([
+            inspectForm(spaceId, session),
+            readPageUrl(spaceId, session),
+          ]);
+          return {
+            status: 200,
+            body: { ok: false, submitted: false, reason: "form_changed", form: latestForm, url: latestUrl },
+          };
+        }
+        if (submitNavigated || (submitResult && submitResult.submitted)) {
+          didSubmit = true;
+        } else if (submitResult && submitResult.method === "enter") {
+          const enterKey = {
+            key: "Enter", code: "Enter", text: "\r",
+            windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+          };
+          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyDown", ...enterKey }, session);
+          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyUp", ...enterKey }, session);
+          didSubmit = true;
+        }
       }
-      if (submitNavigated || (submitResult && submitResult.submitted)) {
-        didSubmit = true;
-      } else if (submitResult && submitResult.method === "enter") {
-        const enterKey = {
-          key: "Enter", code: "Enter", text: "\r",
-          windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
-        };
-        await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyDown", ...enterKey }, session);
-        await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyUp", ...enterKey }, session);
-        didSubmit = true;
-      }
+    } finally {
+      await releaseGlobalObjectId(spaceId, session, globalObjectId);
     }
 
     const settled = submit
@@ -274,8 +322,11 @@ export const formHelpersSource = String.raw`
 
 export const formRoutes = String.raw`
       if (method === "POST" && pathname === "/form/inspect") {
-        let body;
-        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        const body = await readBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid form inspect" });
+          return;
+        }
         const spaceId = parseSpaceId(body.spaceId);
         const hasTargetId = body.targetId !== undefined;
         const targetId = hasTargetId ? parseTargetId(body.targetId) : null;
@@ -377,8 +428,11 @@ export const formRoutes = String.raw`
         return;
       }
       if (method === "POST" && pathname === "/form/submit") {
-        let body;
-        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        const body = await readBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid form submit" });
+          return;
+        }
         const spaceId = parseSpaceId(body.spaceId);
         const targetId = parseTargetId(body.targetId);
         const signature = typeof body.signature === "string" ? body.signature.trim() : "";

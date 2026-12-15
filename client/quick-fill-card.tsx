@@ -9,6 +9,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { hostnameFrom } from "../shared/browser";
 import type { EgoFormField, EgoFormFieldKind, EgoFormSnapshot } from "../shared/contracts";
 import { IconButton } from "./browser-header";
+import type en from "./locales/en.json";
 import { messages } from "./messages";
 
 export type QuickFillVariant = "screen" | "inline";
@@ -46,6 +47,13 @@ const FIELD_HINTS: Readonly<Record<EgoFormFieldKind, FieldHintConfig>> = {
   password: { textContentType: "password", autoComplete: "current-password", keyboardType: "default" },
   otp: { textContentType: "oneTimeCode", autoComplete: "one-time-code", keyboardType: "default" },
   text: { textContentType: "none", autoComplete: "off", keyboardType: "default" },
+};
+const FIELD_KIND_LABEL_KEYS: Readonly<Record<EgoFormFieldKind, keyof typeof en>> = {
+  username: "fieldKindUsername",
+  email: "fieldKindEmail",
+  password: "fieldKindPassword",
+  otp: "fieldKindOtp",
+  text: "fieldKindText",
 };
 const NO_FEEDBACK: FeedbackState = { kind: "none" };
 const HTTPS_SCHEME_RE = /^https:\/\//i;
@@ -155,13 +163,14 @@ export function QuickFillCard({
         const isLast = index === form.fields.length - 1;
         const hints = FIELD_HINTS[field.kind];
         const isRevealed = Boolean(revealed[field.id]);
+        const fieldLabel = field.label || t(FIELD_KIND_LABEL_KEYS[field.fallbackKind ?? field.kind]);
         return (
           <View key={field.id} style={{ gap: isInline ? 4 : 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <Text numberOfLines={1} style={{
                 color: colors.foreground, fontSize: isInline ? 12 : 13, fontWeight: "600", flexShrink: 1,
               }}>
-                {field.label}
+                {fieldLabel}
               </Text>
               {field.hasValue && (
                 <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
@@ -177,9 +186,9 @@ export function QuickFillCard({
             }}>
               <TextInput
                 ref={(node) => { inputRefs.current[field.id] = node; }}
-                value={values[field.id] ?? ""} placeholder={field.placeholder ?? field.label}
+                value={values[field.id] ?? ""} placeholder={field.placeholder ?? fieldLabel}
                 onChangeText={(text) => setValues((prev) => ({ ...prev, [field.id]: text }))}
-                placeholderTextColor={colors.foregroundMuted} accessibilityLabel={field.label}
+                placeholderTextColor={colors.foregroundMuted} accessibilityLabel={fieldLabel}
                 editable={!disabled && !submitting} secureTextEntry={isPassword && !isRevealed}
                 autoCapitalize="none" autoCorrect={false} spellCheck={false}
                 textContentType={hints.textContentType} autoComplete={hints.autoComplete}

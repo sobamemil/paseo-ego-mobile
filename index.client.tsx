@@ -1,6 +1,7 @@
 import type {
   PluginClientContext,
   PluginSidebarItemProps,
+  PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { BrowserScreen } from "./client/browser-screen";
@@ -16,6 +17,10 @@ function BrowserItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
       onPress={() => openScreen({ screenId: "browser" })}
     />
   );
+}
+
+function BrowserPanel({ tab, ...props }: PluginWorkspacePanelProps) {
+  return <BrowserScreen {...props} params={{ ...props.params }} onTitleChange={tab.setTitle} />;
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -39,7 +44,7 @@ export default function contribute(client: PluginClientContext) {
     id: "browser",
     title: messages.message("title"),
     icon: "Globe",
-    Component: BrowserScreen,
+    Component: BrowserPanel,
   });
   const removeCommandCenter = client.addCommandCenterItem({
     id: "open-browser",

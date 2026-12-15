@@ -8,7 +8,7 @@ import {
   normalizeSentinelInput,
   SENTINEL,
   type TextDelta,
-} from "./direct-input";
+} from "../shared/direct-input";
 
 function applyDelta(text: string, delta: TextDelta): string {
   const points = Array.from(text);

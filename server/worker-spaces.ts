@@ -24,6 +24,7 @@ export const spaceRoutes = String.raw`
             pinned: Boolean(space.pinned),
           };
         });
+        knownWaitingSpaces = spaces.some((space) => space.ownership === "agentDelegatedToUser");
         sendJson(res, 200, { spaces });
         return;
       }
@@ -33,7 +34,8 @@ export const spaceRoutes = String.raw`
           : (result && Array.isArray(result.profiles)) ? result.profiles : [];
         sendJson(res, 200, {
           profiles: list.map((profile) => ({
-            id: String(profile.id), name: String(profile.name || profile.id),
+            id: String(profile.id),
+            name: typeof profile.name === "string" ? profile.name.trim() : "",
           })),
         });
         return;
@@ -54,6 +56,10 @@ export const spaceRoutes = String.raw`
       }
       if (method === "POST" && pathname === "/space/create") {
         const body = await readBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid space create" });
+          return;
+        }
         const name = String(body.name || ("Ego Mobile " + new Date().toISOString()));
         const profileId = typeof body.profileId === "string" ? body.profileId.trim() : "";
         const result = profileId
@@ -61,8 +67,8 @@ export const spaceRoutes = String.raw`
           : await ego.createTaskSpace(name);
         const code = ownershipCode(result);
         if (code) { sendJson(res, 409, { error: code }); return; }
-        const id = Number(result && (result.id ?? result.spaceId)) || 0;
-        if (!id) { sendJson(res, 502, { error: "createTaskSpace returned no space id" }); return; }
+        const id = parseSpaceId(result && (result.id ?? result.spaceId));
+        if (id === null) { sendJson(res, 502, { error: "createTaskSpace returned no space id" }); return; }
         sendJson(res, 200, { space: {
           id,
           name: (result && result.name) ? String(result.name) : name,

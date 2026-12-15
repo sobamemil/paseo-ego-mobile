@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyTap, wheelStep } from "./gestures";
+import { classifyTap, wheelStep } from "../shared/gestures";
 
 test("the first release dispatches immediately and only a nearby second release doubles", () => {
   const tap = { x: 0, y: 0, at: 0 };

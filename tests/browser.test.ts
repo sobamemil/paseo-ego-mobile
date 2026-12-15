@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseInterval } from "../client/settings-draft";
+import { displayProfile, selectedSpaceTitle } from "../client/space-labels";
+import en from "../client/locales/en.json";
+import ko from "../client/locales/ko.json";
+import {
+  applyFocus,
+  initialDrawer,
+  keyboardTypes,
+  resolveShowUnassignedBanner,
+  selectBannerSpace,
+  shouldSuppressUtilityBlur,
+} from "../shared/browser";
+import { EgoFocusedInputSchema, EgoSummaryEventSchema, egoInputRpc } from "../shared/contracts";
+
+test("locale keys match and both product titles use Ego Mobile", () => {
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(ko).sort());
+  assert.equal(en.title, "Ego Mobile");
+  assert.equal(ko.title, en.title);
+  assert.equal(en.settings, "Ego Mobile Settings");
+  assert.equal(ko.settings, "Ego Mobile 설정");
+});
+
+test("only the first waiting space for this exact, nonempty agent can appear in chat", () => {
+  const owners = [undefined, null, "", "other", "agent", "agent"];
+  const summary = EgoSummaryEventSchema.parse({
+    type: "summary", available: true, waitingCount: owners.length, totalSpaces: owners.length,
+    waitingSpaces: owners.map((ownerAgentId, id) => ({ id, ownerAgentId, name: "Space", recentTabTitles: [] })),
+  });
+  for (const agent of [undefined, null, "", " ", "missing", "Agent"]) {
+    assert.equal(selectBannerSpace(summary, agent), null);
+  }
+  assert.equal(selectBannerSpace(null, "agent"), null);
+  assert.equal(selectBannerSpace(summary, "agent")?.id, 4);
+  assert.equal(selectBannerSpace(summary, "other")?.id, 3);
+});
+
+test("showUnassignedBanner shows unowned waiting spaces only when no bound space exists, and never shows another agent's space", () => {
+  const summary = EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: 3,
+    totalSpaces: 3,
+    waitingSpaces: [
+      { id: 10, ownerAgentId: "other-agent", name: "Other", recentTabTitles: [] },
+      { id: 11, ownerAgentId: null, name: "Unassigned", recentTabTitles: [] },
+      { id: 12, ownerAgentId: "my-agent", name: "Mine", recentTabTitles: [] },
+    ],
+  });
+
+  // Bound space takes precedence over unassigned space.
+  assert.equal(selectBannerSpace(summary, "my-agent", { showUnassigned: true })?.id, 12);
+  // Another agent falls back to unassigned space #11 when showUnassigned is true, never #10.
+  assert.equal(selectBannerSpace(summary, "third-agent", { showUnassigned: true })?.id, 11);
+  // When only another agent's space is waiting, unassigned fallback still returns null.
+  const otherOnly = { ...summary, waitingSpaces: [summary.waitingSpaces[0]] };
+  assert.equal(selectBannerSpace(otherOnly, "third-agent", { showUnassigned: true }), null);
+  // Offline summary never renders a banner.
+  assert.equal(selectBannerSpace({ ...summary, available: false }, "my-agent", { showUnassigned: true }), null);
+});
+
+test("focus metadata strips extra fields and defaults to text", () => {
+  const result = egoInputRpc.output.parse({
+    ok: true, reason: null, focusedInput: { editable: true, value: "never-return" },
+  });
+  assert.deepEqual(result.focusedInput, { editable: true, inputType: "text" });
+});
+
+test("editable taps open and mask, empty automatic drawers close, manual drawers and drafts stay", () => {
+  const password = EgoFocusedInputSchema.parse({ editable: true, inputType: "password", placeholder: "PIN" });
+  const email = EgoFocusedInputSchema.parse({ editable: true, inputType: "email" });
+  const outside = EgoFocusedInputSchema.parse({ editable: false });
+  const open = applyFocus(initialDrawer, password);
+  assert.equal(open.mode, "auto");
+  assert.equal(open.masked, true);
+  assert.equal(open.field?.placeholder, "PIN");
+  assert.equal(applyFocus(open, email).masked, false);
+  assert.equal(keyboardTypes[email.inputType], "email-address");
+  assert.deepEqual(applyFocus(open, outside), initialDrawer);
+  const manualOutside = applyFocus({ ...open, mode: "manual" }, outside);
+  assert.equal(manualOutside.mode, "manual");
+  assert.equal(manualOutside.field, null);
+  assert.equal(manualOutside.masked, false, "clears masked when leaving password field with empty text");
+  const draft = { ...open, text: "draft" };
+  assert.deepEqual(applyFocus(draft, outside), draft);
+  assert.equal(applyFocus(draft, email).masked, true);
+});
+
+test("interval drafts only accept whole seconds within each setting's limits", () => {
+  for (const [field, min, max] of [
+    ["handoffPollSeconds", 3, 60],
+    ["idleReleaseSeconds", 30, 900],
+  ] as const) {
+    for (const draft of ["", " ", "-5", "3.5", "3e1", "0x30", String(min - 1), String(max + 1)]) {
+      assert.equal(parseInterval(field, draft), null);
+    }
+    assert.equal(parseInterval(field, String(min)), min);
+    assert.equal(parseInterval(field, String(max)), max);
+  }
+});
+
+test("profile labels fall back to the translated name, not an ID", () => {
+  for (const locale of [en, ko]) {
+    for (const name of ["", " ", null, undefined]) {
+      assert.equal(displayProfile(name, locale.defaultProfile), locale.defaultProfile);
+      assert.equal(displayProfile(name, locale.defaultProfile, 0), `${locale.defaultProfile} 1`);
+      assert.equal(displayProfile(name, locale.defaultProfile, 2), `${locale.defaultProfile} 3`);
+    }
+    assert.equal(displayProfile("  Work  ", locale.defaultProfile), "Work");
+    assert.equal(displayProfile("  Work  ", locale.defaultProfile, 0), "Work");
+    assert.match(locale.settingsRange, /{{min}}.*{{max}}/);
+  }
+});
+
+test("unassigned banner stays disabled while settings are loading and native blur suppression stays off", () => {
+  const summary = EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: 1,
+    totalSpaces: 1,
+    waitingSpaces: [{ id: 5, ownerAgentId: null, name: "Unowned", recentTabTitles: [] }],
+  });
+
+  // Loading / invalid settings must evaluate showUnassignedBanner to false so nothing flickers.
+  const loadingShowUnassigned = resolveShowUnassignedBanner("loading", true);
+  assert.equal(loadingShowUnassigned, false);
+  assert.equal(selectBannerSpace(summary, "agent-1", { showUnassigned: loadingShowUnassigned }), null);
+  assert.equal(resolveShowUnassignedBanner("invalid", true), false);
+  assert.equal(resolveShowUnassignedBanner("ready", false), false);
+  assert.equal(resolveShowUnassignedBanner("ready", true), true);
+
+  // Native platforms must never suppress onBlur buffer resets on utility key presses.
+  assert.equal(shouldSuppressUtilityBlur(false, true), false);
+  assert.equal(shouldSuppressUtilityBlur(false, false), false);
+  assert.equal(shouldSuppressUtilityBlur(true, true), true);
+  assert.equal(shouldSuppressUtilityBlur(true, false), false);
+});
+
+test("panel title follows space zero, renaming, going offline and returning to the list", () => {
+  const summary = EgoSummaryEventSchema.parse({
+    type: "summary", available: true, waitingCount: 1, totalSpaces: 1,
+    waitingSpaces: [{ id: 0, name: "  Work  ", recentTabTitles: [] }],
+  });
+  assert.equal(selectedSpaceTitle(summary, 0), "Work");
+  summary.waitingSpaces[0].name = "Records";
+  assert.equal(selectedSpaceTitle(summary, 0), "Records");
+  assert.equal(selectedSpaceTitle(summary, 1), null);
+  assert.equal(selectedSpaceTitle(summary, null), null);
+  assert.equal(selectedSpaceTitle({ ...summary, available: false }, 0), null);
+  assert.equal(selectedSpaceTitle(null, 0), null);
+});

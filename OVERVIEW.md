@@ -1,15 +1,21 @@
 # Ego Mobile
 
-View and control the ego lite browser running on your computer from Paseo on mobile, desktop, and web. The plugin streams the active tab as a live picture, forwards taps, drags, typing, and key presses into the page, and lists the task spaces an agent has handed to you.
+Open **Ego Mobile** in the Paseo sidebar, Command Center, or a Workspace Panel. The workspace slash command is `/ego-mobile`. Choose a space to see its active browser tab. A panel follows the space name and restores its default title when you return to the list.
 
-Open **Ego Mobile** from the sidebar or Command Center and choose a space. Tap an editable field to open the matching keyboard. Passwords are masked by default. Use More to switch between mobile and desktop mode, open a new tab, copy the URL, or reset zoom.
+## Setup
 
-A waiting space appears in the chat of its assigned agent. Unassigned spaces remain available from the sidebar. Select **Done** to give back control.
+Use Paseo 0.20.3 or later on macOS, Linux, or Windows. Install ego lite on the same computer as the Paseo daemon first. The host looks up `ego-browser` from your settings, `EGO_BROWSER_PATH` or `EGO_BROWSER_BIN`, `PATH`, and standard per-OS installation folders. If the daemon cannot locate it, set the executable path in **Ego Mobile Settings**. The client runs on mobile, desktop, and web.
 
-When an agent hands a space to you and the plugin is running, Paseo sends a notification. Opening it jumps to that space. The handoff watcher polls the daemon on an interval you set, so notifications arrive within a few seconds of the handoff.
+## Using a space
 
-The plugin starts a local worker process when the plugin loads. The worker attaches to ego lite over the loopback interface, holds the screencast, and exits when the parent daemon exits or after a period without activity. Closing the viewport stops the screencast immediately, so an idle browser costs no frames.
+- **Live Screen** shows the active tab. Direct Screen Typing uses the keyboard in the screen view, and desktop web supports mouse wheel scrolling.
+- **Quick Fill** appears for recognized login, sign-up, and verification forms across multiple languages. When enabled, non-background agents receive the `ego_mobile_bind_space` tool so waiting spaces appear directly in that chat. Unassigned waiting spaces can also appear in chat or in the space list.
+- Choose **Done** when finished. Closing the screen attempts a best-effort release, and reaching the idle cleanup timeout also releases mobile control and stops streams.
 
-Settings live under the plugin settings screen. You can point the plugin at a specific ego-browser binary, choose the frame format and quality, turn handoff notifications on or off, set the handoff poll interval, pick a default profile, and set how long a controlled space stays controlled without input.
+The settings screen includes frame format (JPEG by default), quality, handoff notifications, check interval, dynamic profile selection by name, idle release timeout, automatic agent binding, unassigned chat banner toggle, and custom search engine URL. Numeric edits and search URLs are checked when you leave the field.
 
-The local worker uses a per-run token. Page images and text you explicitly send travel through Paseo. Tapping a field never reads its existing value. Space and agent ID associations are stored on the daemon host.
+## Data and limitations
+
+The plugin generates `worker.mjs` and `worker-config.json` with owner-only permissions (`0600`) inside the plugin runtime directory (`0700`) to run the local browser bridge. The bridge listens on loopback only, verifies requests with a per-launch Bearer token, limits `POST /cdp` to navigation, input, dialog, and viewport emulation methods, and exits when idle without active streams, controlled spaces, or waiting spaces.
+
+Quick Fill inspects form metadata such as field labels, types, and autocomplete hints without reading field values or cookies. Frames and submitted text travel through Paseo, so a visible page can contain sensitive information. The plugin does not provide a credential vault. Some forms require manual completion on **Live Screen**.

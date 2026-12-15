@@ -70,7 +70,7 @@ export function BrowserHeader({
         flex: isQuickFill ? 1 : undefined, minWidth: 0,
         flexDirection: "row", alignItems: "center", gap: 4,
       }}>
-        <IconButton theme={theme} label={t("spaces")} icon="Layers" size={18} onPress={onBack} />
+        <IconButton theme={theme} label={t("spaces")} icon="Layers" size={18} disabled={busy} onPress={onBack} />
         {isQuickFill ? (
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name={isHttps ? "Lock" : "Globe"} size={13}

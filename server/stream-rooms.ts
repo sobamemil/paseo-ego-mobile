@@ -17,6 +17,7 @@ export function createStreamRooms(
   deps: ControllerDeps,
   cancelIdle: (spaceId: number) => void,
   scheduleIdle: (spaceId: number) => void,
+  onViewportSize?: (spaceId: number, targetId: string, size: { width: number; height: number }) => void,
 ) {
   const rooms = new Map<string, StreamRoom>();
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -63,6 +64,9 @@ export function createStreamRooms(
         const event = EgoStreamEventSchema.safeParse(raw);
         if (!event.success) return;
         room.attempts = 0;
+        if (event.data.type === "frame" && event.data.width > 0 && event.data.height > 0) {
+          onViewportSize?.(spaceId, targetId, { width: event.data.width, height: event.data.height });
+        }
         if (event.data.type === "state") room.lastState = event.data;
         publish(event.data);
       }, (error) => {
@@ -95,6 +99,14 @@ export function createStreamRooms(
 
   return {
     openStream,
+    hasSpace(spaceId: number): boolean {
+      for (const room of rooms.values()) {
+        if (room.spaceId === spaceId && room.subscribers.size > 0) {
+          return true;
+        }
+      }
+      return false;
+    },
     stopSpace(spaceId: number) {
       for (const room of rooms.values()) if (room.spaceId === spaceId) stop(room);
     },

@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSpaceOwnerStore, type SpaceOwnerStore } from "./space-owners";
+import { createSpaceOwnerStore, type SpaceOwnerStore } from "../server/space-owners";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createHandoffWatcher, sortSpaces } from "./handoff-watcher";
-import type { WorkerBridge } from "./worker-manager";
-import type { EgoMobileSettings } from "../shared/settings";
+import { createHandoffWatcher, sortSpaces } from "../server/handoff-watcher";
+import type { WorkerBridge } from "../server/worker-manager";
+import { DEFAULT_SEARCH_ENGINE_URL, type EgoMobileSettings } from "../shared/settings";
 import type { EgoTaskSpace } from "../shared/contracts";
 
 const SETTINGS: EgoMobileSettings = {
@@ -17,6 +17,9 @@ const SETTINGS: EgoMobileSettings = {
   handoffPollSeconds: 5,
   defaultProfileId: "",
   idleReleaseSeconds: 120,
+  enableAgentBindingHook: true,
+  showUnassignedBanner: true,
+  searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
 };
 
 function bridgeWith(spaces: EgoTaskSpace[] | Error): WorkerBridge & { requests: number } {
@@ -27,7 +30,7 @@ function bridgeWith(spaces: EgoTaskSpace[] | Error): WorkerBridge & { requests: 
     async request(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
       state.requests += 1;
       if (spaces instanceof Error) throw spaces;
-      if (path === "/spaces") return { spaces };
+      if (path.startsWith("/spaces")) return { spaces };
       return { ok: true };
     },
     openStream() { return { close() {}, done: Promise.resolve() }; },
@@ -45,7 +48,13 @@ function watcherWith(
   } = {},
 ) {
   const notifications: Array<{ body: string; spaceId: string }> = [];
-  const summaries: Array<{ waitingCount: number; totalSpaces: number }> = [];
+  const summaries: Array<{
+    available: boolean;
+    waitingCount: number;
+    totalSpaces: number;
+    waitingSpaces: unknown[];
+    spaces: unknown[];
+  }> = [];
   const timers: Array<{ fn: () => void; ms: number }> = [];
   const watcher = createHandoffWatcher({
     bridge,
@@ -118,18 +127,49 @@ test("notifications respect the settings toggle", async () => {
   assert.equal(notifications.length, 0);
 });
 
-test("offline polls resolve null and back off without notifying", async () => {
+test("offline polls publish empty offline summary, resolve null, and back off without notifying", async () => {
   const bridge = bridgeWith(new Error("ECONNRESET"));
-  const { watcher, notifications, timers } = watcherWith(bridge);
+  const { watcher, notifications, summaries, timers } = watcherWith(bridge);
   watcher.start();
   const summary = await watcher.pollOnce();
   assert.equal(summary, null);
   assert.equal(notifications.length, 0);
+  const offlineSummary = summaries.at(-1);
+  assert.deepEqual(offlineSummary, {
+    available: false,
+    waitingCount: 0,
+    totalSpaces: 0,
+    waitingSpaces: [],
+    spaces: [],
+  });
   // Backoff is base interval times four, capped at sixty seconds.
   const backoff = timers[timers.length - 1];
   assert.ok(backoff);
   assert.equal(backoff.ms, SETTINGS.handoffPollSeconds * 1000 * 4);
   watcher.stop();
+});
+
+test("notification fallback uses locale-neutral #id when space name is empty and polls /spaces?passive=1", async () => {
+  const seenPaths: string[] = [];
+  const spaces: EgoTaskSpace[] = [
+    { id: 7, name: "", ownership: "agent", recentTabTitles: [] },
+  ];
+  const bridge: WorkerBridge = {
+    async ensure() { return { port: 1, pid: 1, nodeVersion: "v1", version: "0.6.5" }; },
+    async request(_method, path) {
+      seenPaths.push(path);
+      return { spaces };
+    },
+    openStream() { return { close() {}, done: Promise.resolve() }; },
+    async heartbeat() {},
+    async dispose() {},
+  };
+  const { watcher, notifications } = watcherWith(bridge);
+  await watcher.pollOnce();
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  await watcher.pollOnce();
+  assert.equal(seenPaths[0], "/spaces?passive=1");
+  assert.equal(notifications[0].body, "#7");
 });
 
 test("start and stop guard the polling loop", async () => {
@@ -198,7 +238,7 @@ test("pollOnce called during an in-flight poll schedules one immediate follow-up
   const bridge: WorkerBridge = {
     async ensure() { return { port: 1, pid: 1, nodeVersion: "v1", version: "0.6.5" }; },
     async request(_method, path) {
-      if (path === "/spaces") {
+      if (path.startsWith("/spaces")) {
         pollCount += 1;
         if (pollCount === 1) {
           await new Promise<void>((resolve) => { releaseFirstPoll = resolve; });

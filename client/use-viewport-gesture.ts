@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PanResponder, type LayoutChangeEvent } from "react-native";
+import { PanResponder, type LayoutChangeEvent, type View } from "react-native";
 import {
   constrainZoom, DEFAULT_ZOOM, mapClientPointToPage, pinchZoom,
   type Point, type Size, type Zoom,
 } from "../shared/geometry";
-import { classifyTap, moved, wheelStep, type ScrollState, type Tap } from "../shared/gestures";
+import { classifyTap, moved, WHEEL_THROTTLE_MS, wheelStep, type ScrollState, type Tap } from "../shared/gestures";
+import { attachWebWheelListener } from "./web";
 
 export interface ViewportGestureHandlers {
   onTap(x: number, y: number): void;
   onDoubleTap(x: number, y: number): void;
   onRightClick(x: number, y: number): void;
-  onWheel(deltaX: number, deltaY: number): void;
+  onWheel(deltaX: number, deltaY: number, x?: number, y?: number): void;
 }
 
 function touchPairMetrics([a, b]: readonly { locationX: number; locationY: number }[]) {
@@ -29,6 +30,7 @@ export function useViewportGestures(
   frame.current = frameSize;
   const callbacks = useRef(handlers);
   callbacks.current = handlers;
+  const viewportRef = useRef<View | null>(null);
   const size = useRef<Size>({ width: 0, height: 0 });
   const [zoom, setZoom] = useState<Zoom>(DEFAULT_ZOOM);
   const current = useRef<Zoom>(DEFAULT_ZOOM);
@@ -48,6 +50,55 @@ export function useViewportGestures(
     size.current = nativeEvent.layout;
     update(constrainZoom(current.current, size.current, frame.current));
   }, [update]);
+
+  useEffect(() => {
+    let pendingDeltaX = 0;
+    let pendingDeltaY = 0;
+    let pendingLocal: Point | null = null;
+    let lastDispatchedAt = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flush = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!pendingDeltaX && !pendingDeltaY) {
+        return;
+      }
+      const deltaX = pendingDeltaX;
+      const deltaY = pendingDeltaY;
+      const local = pendingLocal;
+      pendingDeltaX = 0;
+      pendingDeltaY = 0;
+      pendingLocal = null;
+      lastDispatchedAt = Date.now();
+      const pagePoint = local
+        ? mapClientPointToPage(local, size.current, frame.current, current.current)
+        : null;
+      callbacks.current.onWheel(deltaX, deltaY, pagePoint?.x, pagePoint?.y);
+    };
+
+    const detach = attachWebWheelListener(viewportRef.current, (event) => {
+      pendingDeltaX += event.deltaX;
+      pendingDeltaY += event.deltaY;
+      pendingLocal = { x: event.localX, y: event.localY };
+      const elapsed = Date.now() - lastDispatchedAt;
+      if (elapsed >= WHEEL_THROTTLE_MS) {
+        flush();
+      } else if (!flushTimer) {
+        flushTimer = setTimeout(flush, WHEEL_THROTTLE_MS - elapsed);
+      }
+    });
+
+    return () => {
+      detach();
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    };
+  }, []);
 
   const panResponder = useMemo(() => {
     let pinch: ReturnType<typeof touchPairMetrics> | null = null;
@@ -127,5 +178,5 @@ export function useViewportGestures(
     });
   }, [update]);
 
-  return { panResponder, zoom, resetZoom, onLayout };
+  return { panResponder, zoom, resetZoom, onLayout, viewportRef };
 }

@@ -28,7 +28,7 @@ export function Viewport({
     onTap: (x, y) => onInput({ kind: "tap", x, y, clickCount: 1 }),
     onDoubleTap: (x, y) => onInput({ kind: "doubleTap", x, y }),
     onRightClick: (x, y) => onInput({ kind: "rightClick", x, y }),
-    onWheel: (deltaX, deltaY) => onInput({ kind: "wheel", deltaX, deltaY }),
+    onWheel: (deltaX, deltaY, x, y) => onInput({ kind: "wheel", deltaX, deltaY, x, y }),
   }, frame ?? { width: 0, height: 0 }, resetKey);
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
     gestures.onLayout(event);
@@ -44,7 +44,7 @@ export function Viewport({
 
   return (
     <View style={{ flex: 1, overflow: "hidden", backgroundColor: c.surface0 }}>
-      <View style={{ flex: 1 }} onLayout={handleLayout}
+      <View ref={gestures.viewportRef} style={{ flex: 1 }} onLayout={handleLayout}
         accessibilityLabel={t("viewport")} {...gestures.panResponder.panHandlers}>
         {frame ? (
           <FrameImage

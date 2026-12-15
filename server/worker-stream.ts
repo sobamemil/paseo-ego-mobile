@@ -32,6 +32,7 @@ export const streamSource = String.raw`
     // perform the single ordered stop + emulation clear + detach cleanly.
     if (stream.attaching) {
       finish();
+      lastActivity = Date.now();
       return Promise.resolve();
     }
     const sessionId = stream.sessionId;
@@ -46,8 +47,12 @@ export const streamSource = String.raw`
           activeEmulations.delete(key);
         }
         await sendCDP(spaceId, "Target.detachFromTarget", { sessionId }).catch(() => {});
-      })().then(finish);
+      })().then(() => {
+        lastActivity = Date.now();
+        finish();
+      });
     }
+    lastActivity = Date.now();
     finish();
     return Promise.resolve();
   }
@@ -137,6 +142,7 @@ export const streamSource = String.raw`
       stream.lastFrameData = data;
       stream.sequence += 1;
       stream.lastFrameAt = Date.now();
+      lastActivity = stream.lastFrameAt;
       send({
         type: "frame",
         sequence: stream.sequence,

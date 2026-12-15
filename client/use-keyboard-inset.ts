@@ -1,3 +1,4 @@
+import { isWeb } from "./web";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Dimensions, Keyboard, Platform, type KeyboardEvent, type View } from "react-native";
 import { computeKeyboardOverlap } from "../shared/hybrid";
@@ -18,7 +19,7 @@ export function useKeyboardInset(): KeyboardInsetState {
   const [inset, setInset] = useState(0);
 
   useEffect(() => {
-    if (Platform.OS === "web") {
+    if (isWeb) {
       return;
     }
 

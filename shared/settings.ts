@@ -1,9 +1,29 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const DEFAULT_SEARCH_ENGINE_URL = "https://www.google.com/search?q={query}";
+
+/** Validate optional http/https search URL template (empty resets to default). */
+export function isValidSearchEngineUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const probe = trimmed.includes("{query}")
+    ? trimmed.replaceAll("{query}", "query")
+    : trimmed;
+  try {
+    const parsed = new URL(probe);
+    const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+    return isHttp && Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
 /** Host-scoped so the daemon-side worker manager can read the same values as the client. */
 export const EgoMobileSettingsSchema = z.object({
-  /** Absolute path to the ego-browser binary. Empty means resolve from PATH. */
+  /** Absolute path to the ego-browser binary. Empty means resolve dynamically. */
   egoBrowserPath: z.string().default(""),
   frameFormat: z.enum(["webp", "jpeg"]).default("jpeg"),
   quality: z.enum(["low", "medium", "high"]).default("medium"),
@@ -11,6 +31,13 @@ export const EgoMobileSettingsSchema = z.object({
   handoffPollSeconds: z.number().int().min(3).max(60).default(5),
   defaultProfileId: z.string().default(""),
   idleReleaseSeconds: z.number().int().min(30).max(900).default(120),
+  enableAgentBindingHook: z.boolean().default(true),
+  showUnassignedBanner: z.boolean().default(true),
+  searchEngineUrl: z
+    .string()
+    .default(DEFAULT_SEARCH_ENGINE_URL)
+    .refine(isValidSearchEngineUrl, "Search engine URL must use http or https")
+    .transform((value) => value.trim() || DEFAULT_SEARCH_ENGINE_URL),
 });
 
 export type EgoMobileSettings = z.output<typeof EgoMobileSettingsSchema>;

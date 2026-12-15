@@ -88,12 +88,19 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
       try { owners?.syncFromDisk(); } catch { /* retry before publishing */ }
       const revision = owners?.revision;
       try {
-        const result = await deps.bridge.request("GET", "/spaces");
+        const result = await deps.bridge.request("GET", "/spaces?passive=1");
         spaces = SpaceListSchema.parse(result).spaces;
         offline = false;
       } catch {
-        // Offline: back off quietly, never spam logs (G9).
+        // Offline: back off quietly, clear stale client state, and never spam logs (G9).
         offline = true;
+        deps.onSummary({
+          available: false,
+          waitingCount: 0,
+          totalSpaces: 0,
+          waitingSpaces: [],
+          spaces: [],
+        });
         schedule();
         return null;
       }
@@ -128,7 +135,7 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
             if (notifyEnabled) {
               void Promise.resolve(deps.notify({
                 title: "Ego Mobile",
-                body: space.name || ("Space " + space.id),
+                body: space.name || ("#" + space.id),
                 key: "ego-handoff:" + space.id,
                 open: {
                   type: "screen", screenId: "browser",

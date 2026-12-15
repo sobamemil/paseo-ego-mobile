@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { containedRect, constrainZoom, DEFAULT_ZOOM, mapClientPointToPage, pinchZoom } from "./geometry";
+import { containedRect, constrainZoom, DEFAULT_ZOOM, mapClientPointToPage, pinchZoom } from "../shared/geometry";
 
 const container = { width: 300, height: 300 };
 const frame = { width: 800, height: 400 };

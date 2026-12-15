@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EgoMobileSettingsSchema, egoMobileSettings, QUALITY_MAP } from "./settings";
+import {
+  DEFAULT_SEARCH_ENGINE_URL,
+  EgoMobileSettingsSchema,
+  egoMobileSettings,
+  QUALITY_MAP,
+} from "../shared/settings";
 
 test("is host-scoped with safe defaults", () => {
   assert.equal(egoMobileSettings.scope, "host");
@@ -13,6 +18,9 @@ test("is host-scoped with safe defaults", () => {
     handoffPollSeconds: 5,
     defaultProfileId: "",
     idleReleaseSeconds: 120,
+    enableAgentBindingHook: true,
+    showUnassignedBanner: true,
+    searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
   });
 });
 
@@ -52,4 +60,27 @@ test("quality presets map to low-latency JPEG quality and settle timings", () =>
   assert.ok(QUALITY_MAP.medium.quality < QUALITY_MAP.high.quality);
   assert.ok(QUALITY_MAP.low.settleMs > QUALITY_MAP.medium.settleMs);
   assert.ok(QUALITY_MAP.medium.settleMs > QUALITY_MAP.high.settleMs);
+});
+
+test("validates searchEngineUrl and normalizes empty strings to default", () => {
+  assert.equal(
+    EgoMobileSettingsSchema.parse({ searchEngineUrl: "" }).searchEngineUrl,
+    DEFAULT_SEARCH_ENGINE_URL,
+  );
+  assert.equal(
+    EgoMobileSettingsSchema.parse({ searchEngineUrl: "   " }).searchEngineUrl,
+    DEFAULT_SEARCH_ENGINE_URL,
+  );
+  assert.equal(
+    EgoMobileSettingsSchema.parse({ searchEngineUrl: "https://kagi.com/search?q={query}" }).searchEngineUrl,
+    "https://kagi.com/search?q={query}",
+  );
+  assert.equal(
+    EgoMobileSettingsSchema.safeParse({ searchEngineUrl: "javascript:alert(1)" }).success,
+    false,
+  );
+  assert.equal(
+    EgoMobileSettingsSchema.safeParse({ searchEngineUrl: "not-a-url" }).success,
+    false,
+  );
 });

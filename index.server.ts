@@ -5,6 +5,7 @@ import {
   egoFormSubmitRpc,
   egoInputRpc,
   egoNavigateRpc,
+  egoProfilesListRpc,
   egoSpaceCloseRpc,
   egoSpaceControlRpc,
   egoSpaceCreateRpc,
@@ -18,6 +19,7 @@ import {
   type EgoSummaryEvent,
 } from "./shared/contracts";
 import { egoMobileSettings } from "./shared/settings";
+import { registerAgentHooks } from "./server/agent-hooks";
 import { createController, type EgoController } from "./server/controller";
 import { createSpaceOwnerStore } from "./server/space-owners";
 import { createHandoffWatcher, type HandoffWatcher } from "./server/handoff-watcher";
@@ -25,17 +27,41 @@ import { createWorkerBridge, resolveEgoBrowserPath, type WorkerBridge } from "./
 
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(egoMobileSettings);
-  let latestSettings = egoMobileSettings.schema.parse({});
-  const unsubscribeSettings = settingsHandle.subscribe((state) => {
-    if (state.status === "ready") latestSettings = state.values;
-  });
-  const settings = () => latestSettings;
-
-  // Resolved once at startup; the bridge reads it lazily on spawn.
-  let resolvedEgoPath = "";
+  const runtimeState = {
+    latestSettings: egoMobileSettings.schema.parse({}),
+    previousBrowserPath: null as string | null,
+    resolvedEgoPath: "",
+  };
+  const settings = () => runtimeState.latestSettings;
 
   const bridge: WorkerBridge = createWorkerBridge({
-    egoBrowserPath: () => settings().egoBrowserPath || resolvedEgoPath,
+    egoBrowserPath: async () => {
+      const resolved = await resolveEgoBrowserPath(settings().egoBrowserPath);
+      if (resolved) {
+        runtimeState.resolvedEgoPath = resolved;
+        return resolved;
+      }
+      return settings().egoBrowserPath || runtimeState.resolvedEgoPath;
+    },
+  });
+
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    if (state.status !== "ready") {
+      return;
+    }
+    runtimeState.latestSettings = state.values;
+    const nextPath = state.values.egoBrowserPath;
+    const pathChanged = runtimeState.previousBrowserPath !== null
+      && runtimeState.previousBrowserPath !== nextPath;
+    runtimeState.previousBrowserPath = nextPath;
+    if (pathChanged) {
+      runtimeState.resolvedEgoPath = "";
+      void resolveEgoBrowserPath(nextPath).then((resolved) => {
+        if (resolved) {
+          runtimeState.resolvedEgoPath = resolved;
+        }
+      });
+    }
   });
 
   const controller: EgoController = createController({
@@ -68,6 +94,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(egoStatusRpc, () => controller.status());
+  server.handle(egoProfilesListRpc, () => controller.profilesList());
   server.handle(egoSpaceCreateRpc, async (input) => {
     const { space } = await controller.spaceCreate(input);
     // A corrupt space-owners.json must never fail an already-succeeded creation.
@@ -172,13 +199,24 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  void resolveEgoBrowserPath(settings().egoBrowserPath, async () => {}).then((resolved) => {
-    if (resolved) resolvedEgoPath = resolved;
+  const unregisterAgentHooks = registerAgentHooks(server, {
+    owners,
+    settings,
+    onOwnershipChanged: () => {
+      void watcher.pollOnce();
+    },
+  });
+
+  void resolveEgoBrowserPath(settings().egoBrowserPath).then((resolved) => {
+    if (resolved) {
+      runtimeState.resolvedEgoPath = resolved;
+    }
   });
 
   watcher.start();
 
   return async () => {
+    unregisterAgentHooks();
     watcher.stop();
     await unsubscribeSettings();
     await controller.dispose();

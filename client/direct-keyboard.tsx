@@ -12,9 +12,10 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { EgoInputEvent } from "../shared/contracts";
-import { keyboardTypes, type DrawerState } from "../shared/browser";
+import { keyboardTypes, shouldSuppressUtilityBlur, type DrawerState } from "../shared/browser";
 import { createDirectInputQueue, SENTINEL, type DirectInputQueue } from "../shared/direct-input";
 import { messages } from "./messages";
+import { isWeb, scheduleWebRefocus } from "./web";
 
 const UTILITY_KEYS = [
   ["Tab", "tab", "Tab"],
@@ -80,6 +81,8 @@ export function DirectKeyboard({
   const bufferTextRef = useRef(initialText);
   const previousField = useRef(field);
   const previousResetSeq = useRef(resetSeq);
+  const suppressBlurRef = useRef(false);
+  const refocusCleanupRef = useRef<(() => void) | null>(null);
 
   function setLocalBuffer(nextText: string, bumpRev = false) {
     bufferTextRef.current = nextText;
@@ -126,6 +129,7 @@ export function DirectKeyboard({
   }, [desiredUseSentinel]);
 
   useEffect(() => () => {
+    refocusCleanupRef.current?.();
     queueRef.current?.reset();
   }, []);
 
@@ -171,6 +175,15 @@ export function DirectKeyboard({
       () => onInputRef.current({ kind: "keyPress", key }),
       { cancelOnDeltaFailure: false, nextUseSentinel },
     );
+    if (isWeb) {
+      refocusCleanupRef.current?.();
+      refocusCleanupRef.current = scheduleWebRefocus(() => {
+        suppressBlurRef.current = false;
+        if (!disabled) {
+          inputRef.current?.focus();
+        }
+      });
+    }
   }
 
   function handleClose() {
@@ -202,7 +215,12 @@ export function DirectKeyboard({
           onChangeText={handleChangeText}
           onKeyPress={handleKeyPress}
           onSubmitEditing={handleSubmit}
-          onBlur={() => resetBuffer(desiredUseSentinel)}
+          onBlur={() => {
+            if (shouldSuppressUtilityBlur(isWeb, suppressBlurRef.current)) {
+              return;
+            }
+            resetBuffer(desiredUseSentinel);
+          }}
           autoCapitalize="none"
           autoCorrect={false}
           autoComplete="off"
@@ -224,6 +242,20 @@ export function DirectKeyboard({
           accessibilityLabel={t(label)}
           disabled={disabled}
           hitSlop={KEY_HIT_SLOP}
+          onPressIn={() => {
+            if (isWeb) {
+              suppressBlurRef.current = true;
+            }
+          }}
+          onPressOut={() => {
+            if (!isWeb) {
+              return;
+            }
+            refocusCleanupRef.current?.();
+            refocusCleanupRef.current = scheduleWebRefocus(() => {
+              suppressBlurRef.current = false;
+            });
+          }}
           onPress={() => handleUtilityKey(key)}
           style={({ pressed }) => ({
             height: 26,

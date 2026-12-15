@@ -5,6 +5,7 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { EgoTaskSpace } from "../shared/contracts";
 import { IconButton } from "./browser-header";
+import { displayProfile } from "./space-labels";
 import { messages } from "./messages";
 
 export interface SpacesListProps {
@@ -83,7 +84,7 @@ export function SpacesList({
         const waiting = space.ownership === "agentDelegatedToUser";
         const controlled = space.id === activeSpaceId || space.ownership === "user";
         const color = waiting ? c.statusWarning : controlled ? c.accent : c.foregroundMuted;
-        const profile = space.profileName || space.profileId;
+        const profile = displayProfile(space.profileName, t("defaultProfile"));
         const recent = space.recentTabTitles.find(title => title.trim());
         return (
           <View key={space.id} style={[card, row, { paddingRight: 5, borderColor: waiting ? color : c.border }]}>
@@ -104,14 +105,12 @@ export function SpacesList({
                       {t(waiting ? "waiting" : controlled ? "ownedByUser" : "ownedByAgent")}
                     </Text>
                   </View>
-                  {!!profile && (
-                    <View style={[badge, { maxWidth: "100%" }]}>
-                      <Icon name="User" size={12} color={c.foregroundMuted} />
-                      <Text numberOfLines={1} style={{ color: c.foregroundMuted, flexShrink: 1, fontSize: 12 }}>
-                        {profile}
-                      </Text>
-                    </View>
-                  )}
+                  <View style={[badge, { maxWidth: "100%" }]}>
+                    <Icon name="User" size={12} color={c.foregroundMuted} />
+                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, flexShrink: 1, fontSize: 12 }}>
+                      {profile}
+                    </Text>
+                  </View>
                 </View>
               </View>
               <Icon name="ChevronRight" size={18} color={c.foregroundMuted} />

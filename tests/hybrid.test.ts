@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EgoFormSnapshot } from "./contracts";
+import type { EgoFormSnapshot } from "../shared/contracts";
 import {
   clampEmulationSize,
   computeKeyboardOverlap,
@@ -16,7 +16,7 @@ import {
   resolveInlineFormSubmit,
   selectHybridMode,
   shouldUpdateEmulationSize,
-} from "./hybrid";
+} from "../shared/hybrid";
 
 const LOGIN_FORM: EgoFormSnapshot = {
   signature: "f1:login-step",

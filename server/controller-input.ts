@@ -6,9 +6,18 @@ export type InputRequest = z.input<typeof egoInputRpc.input>;
 export type InputResult = z.output<typeof egoInputRpc.output>;
 const TapResponse = z.object({ ok: z.literal(true), focusedInput: EgoFocusedInputSchema });
 
+const DEFAULT_WHEEL_X_PIXELS = 200;
+const DEFAULT_WHEEL_Y_PIXELS = 300;
+
+export interface DispatchInputOptions {
+  readonly viewportCenter?: { readonly x: number; readonly y: number };
+}
+
 /** Called after the controller checks the space lease and the tab. */
 export async function dispatchInput(
-  bridge: WorkerBridge, { spaceId, targetId, event }: InputRequest,
+  bridge: WorkerBridge,
+  { spaceId, targetId, event }: InputRequest,
+  options: DispatchInputOptions = {},
 ): Promise<InputResult> {
   const target = { spaceId, targetId };
   const cdp = (method: string, params: Record<string, unknown>) =>
@@ -31,13 +40,29 @@ export async function dispatchInput(
       await cdp("Input.dispatchMouseEvent", { ...mouse, type: "mouseReleased", buttons: 0 });
       break;
     }
-    case "wheel":
+    case "wheel": {
+      const hasExplicitCoords = typeof event.x === "number"
+        && Number.isFinite(event.x)
+        && typeof event.y === "number"
+        && Number.isFinite(event.y);
+      const anchor = hasExplicitCoords
+        ? { x: Math.round(event.x!), y: Math.round(event.y!) }
+        : (options.viewportCenter ?? { x: DEFAULT_WHEEL_X_PIXELS, y: DEFAULT_WHEEL_Y_PIXELS });
       await cdp("Input.dispatchMouseEvent", {
-        type: "mouseWheel", x: 200, y: 300, deltaX: event.deltaX, deltaY: event.deltaY,
+        type: "mouseWheel",
+        x: anchor.x,
+        y: anchor.y,
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
       });
       break;
+    }
     case "insertText":
-      await cdp("Input.insertText", { text: event.text });
+      try {
+        await cdp("Input.insertText", { text: event.text });
+      } catch {
+        throw new Error("insert_text_failed");
+      }
       break;
     case "textDelta":
       try {
@@ -69,9 +94,14 @@ export async function dispatchInput(
       break;
     }
     case "dialog":
-      await cdp("Page.handleJavaScriptDialog", {
-        accept: event.action === "accept", promptText: event.promptText,
-      });
+      try {
+        await cdp("Page.handleJavaScriptDialog", {
+          accept: event.action === "accept",
+          promptText: event.promptText,
+        });
+      } catch {
+        throw new Error("dialog_failed");
+      }
       break;
   }
   return { ok: true, reason: null };
@@ -93,6 +123,12 @@ function keyDefinition(key: string): Record<string, unknown> {
     case "ArrowDown":
       return { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40, nativeVirtualKeyCode: 40 };
     default:
-      return { key, code: "Key" + key.toUpperCase(), text: key, windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0), nativeVirtualKeyCode: key.toUpperCase().charCodeAt(0) };
+      return {
+        key,
+        code: "Key" + key.toUpperCase(),
+        text: key,
+        windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0),
+        nativeVirtualKeyCode: key.toUpperCase().charCodeAt(0),
+      };
   }
 }
