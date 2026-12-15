@@ -1,5 +1,5 @@
 import { EgoStreamEventSchema, type EgoStreamEvent } from "../shared/contracts";
-import { QUALITY_CDP } from "../shared/settings";
+import { QUALITY_MAP } from "../shared/settings";
 import type { ControllerDeps, EgoController } from "./controller";
 import type { StreamHandle } from "./worker-manager";
 
@@ -49,10 +49,13 @@ export function createStreamRooms(
     function start() {
       if (room.stream || room.timer || !room.subscribers.size) return;
       const generation = ++room.generation;
+      const effectiveQuality = deps.settings().quality ?? input.quality;
+      const preset = QUALITY_MAP[effectiveQuality];
       room.stream = deps.bridge.openStream({
         spaceId, targetId,
         format: deps.settings().frameFormat,
-        quality: QUALITY_CDP[input.quality].stream,
+        quality: preset.quality,
+        settleMs: preset.settleMs,
         maxWidth: input.maxWidth ?? 0,
         maxHeight: input.maxHeight ?? 0,
       }, (raw) => {

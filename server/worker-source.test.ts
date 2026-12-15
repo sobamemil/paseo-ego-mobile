@@ -10,8 +10,11 @@ import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "./worker-source";
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.equal(WORKER_SCRIPT_VERSION, 4);
+  assert.equal(WORKER_SCRIPT_VERSION, 5);
   assert.ok(script.length > 1000);
+  // Stream settle uses event-driven one-shot setTimeout, never permanent setInterval polling.
+  assert.equal(/settleTimer\s*=\s*setInterval/.test(script), false);
+  assert.match(script, /scheduleSettle/);
 });
 
 test("worker script is syntactically valid ESM", () => {
@@ -140,11 +143,14 @@ test("/emulation syncs stream state and clears the whole space without targetId"
     const sse = worker.openSse("spaceId=1&targetId=t1", events);
     await waitFor(() => events.some((event) => event.type === "frame"), 5000, "first settle frame");
 
-    // Mobile preset updates the live stream's emulation and viewport size.
+    // Mobile preset updates the live stream's emulation and viewport size at 1.5x DPR.
     const mobile = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile");
     assert.equal(mobile.status, 200);
     assert.deepEqual(mobile.body, { ok: true, preset: "mobile" });
     await waitFor(() => worker.count("Emulation.setDeviceMetricsOverride") === 1, 5000, "mobile override");
+    const overrideCall = worker.calls().find((call) => call.method === "Emulation.setDeviceMetricsOverride");
+    assert.equal(overrideCall?.params?.deviceScaleFactor, 1.5);
+    assert.equal(overrideCall?.params?.mobile, true);
     await waitFor(
       () => events.some((event) => event.type === "state" && event.emulation === "mobile"),
       5000, "mobile state event",
@@ -216,7 +222,8 @@ test("/input/tap dispatches ordered clicks and inspects nested shadow focus with
     assert.deepEqual(response, {
       status: 200, body: { ok: true, focusedInput: { editable, inputType, placeholder } },
     });
-    const calls = worker.calls().slice(-3);
+    const calls = worker.calls().slice(-4);
+    assert.equal(calls.pop()?.method, "Target.detachFromTarget", "ephemeral tap session is detached cleanly");
     assert.equal(calls.pop()?.method, "Runtime.evaluate");
     assert.deepEqual(calls, ["mousePressed", "mouseReleased"].map((type, j) => ({
       method: "Input.dispatchMouseEvent", sessionId: "sess-1",
@@ -289,8 +296,8 @@ test("mid-attach SSE disconnect cancels cleanly without leaking settleTimer or a
   await waitFor(() => worker.count("Target.detachFromTarget") === 1, 5000, "detach after mid-attach cancel");
   assert.ok(worker.count("Page.stopScreencast") >= 1, "active screencast is stopped on cancel");
 
-  // Wait past SETTLE_FIRST_MS + SETTLE_TICK_MS to verify settleTimer never fires.
-  await sleep(450);
+  // Wait past SETTLE_FIRST_MS to verify one-shot settleTimer never fires after cancel.
+  await sleep(350);
   assert.equal(worker.count("Page.captureScreenshot"), 0, "no leaked settleTimer capture");
   assert.equal(events.length, 0, "no events emitted after cancel");
 
@@ -986,4 +993,233 @@ test("streamless form submit/inspect detaches ephemeral sessions without detachi
   await worker.request("POST", "/form/inspect", { spaceId: 1 });
   await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
   assert.equal(worker.count("Target.detachFromTarget"), detachBeforeLive, "never detaches live SSE stream session");
+});
+
+test("POST /input/text-delta dispatches exact Backspace pairs + insertText in one roundtrip, nudges capture, and never leaks input", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1", events);
+  t.after(() => sse.close());
+  await waitFor(() => events.some((event) => event.type === "frame"), 5000, "initial frame");
+  // Default format for /events without format query param is now JPEG at quality 68.
+  const startCall = worker.calls().find((call) => call.method === "Page.startScreencast");
+  assert.equal(startCall?.params?.format, "jpeg");
+  assert.equal(startCall?.params?.quality, 68);
+  assert.equal(events.find((event) => event.type === "frame")?.mimeType, "image/jpeg");
+
+  const callsBefore = worker.calls().length;
+  const shotsBefore = worker.count("Page.captureScreenshot");
+  const resp = await worker.request("POST", "/input/text-delta", {
+    spaceId: 1,
+    targetId: "t1",
+    deleteCount: 2,
+    insertText: "한글",
+  });
+  assert.deepEqual(resp, { status: 200, body: { ok: true } });
+
+  const deltaCalls = worker.calls().slice(callsBefore).filter((call) =>
+    call.method === "Input.dispatchKeyEvent" || call.method === "Input.insertText",
+  );
+  const expectedBackspace = {
+    key: "Backspace",
+    code: "Backspace",
+    windowsVirtualKeyCode: 8,
+    nativeVirtualKeyCode: 8,
+  };
+  assert.deepEqual(deltaCalls, [
+    { method: "Input.dispatchKeyEvent", sessionId: "sess-1", params: { type: "rawKeyDown", ...expectedBackspace } },
+    { method: "Input.dispatchKeyEvent", sessionId: "sess-1", params: { type: "keyUp", ...expectedBackspace } },
+    { method: "Input.dispatchKeyEvent", sessionId: "sess-1", params: { type: "rawKeyDown", ...expectedBackspace } },
+    { method: "Input.dispatchKeyEvent", sessionId: "sess-1", params: { type: "keyUp", ...expectedBackspace } },
+    { method: "Input.insertText", sessionId: "sess-1", params: { text: "한글" } },
+  ]);
+
+  // Nudge capture fires once (~80ms) if no screencast frame arrives after typing.
+  await waitFor(() => worker.count("Page.captureScreenshot") === shotsBefore + 1, 5000, "nudge capture");
+  await sleep(250);
+  assert.equal(worker.count("Page.captureScreenshot"), shotsBefore + 1, "nudge capture fires once without spamming");
+
+  // If a new screencast frame arrives within 80ms after typing, nudgeCapture is cancelled cleanly.
+  const shotsBeforeLive = worker.count("Page.captureScreenshot");
+  await worker.request("POST", "/input/text-delta", { spaceId: 1, targetId: "t1", deleteCount: 0, insertText: "!" });
+  worker.emitFrame("LIVE_AFTER_TYPE", { mimeType: "image/jpeg", deviceWidth: 800, deviceHeight: 600 });
+  await waitFor(() => events.some((event) => event.dataBase64 === "LIVE_AFTER_TYPE"), 5000, "live frame cancels nudge");
+  await sleep(130);
+  assert.equal(worker.count("Page.captureScreenshot"), shotsBeforeLive, "live screencast frame cancels 80ms nudge capture");
+  // The regular settle capture fires later after settleMs (240ms) without spamming.
+  await waitFor(() => worker.count("Page.captureScreenshot") === shotsBeforeLive + 1, 5000, "deferred settle capture");
+
+  // Delete-only delta skips Input.insertText; insert-only skips Backspace.
+  const beforeDeleteOnly = worker.calls().length;
+  await worker.request("POST", "/input/text-delta", { spaceId: 1, targetId: "t1", deleteCount: 1, insertText: "" });
+  const deleteOnly = worker.calls().slice(beforeDeleteOnly).filter((c) => c.method.startsWith("Input."));
+  assert.equal(deleteOnly.length, 2);
+  assert.equal(deleteOnly.some((c) => c.method === "Input.insertText"), false);
+
+  // Validation boundaries and 404 handling.
+  for (const invalid of [
+    { spaceId: -1, targetId: "t1", deleteCount: 0, insertText: "a" },
+    { spaceId: 1, targetId: "", deleteCount: 0, insertText: "a" },
+    { spaceId: 1, targetId: "t1", deleteCount: -1, insertText: "" },
+    { spaceId: 1, targetId: "t1", deleteCount: 201, insertText: "" },
+    { spaceId: 1, targetId: "t1", deleteCount: 1.5, insertText: "" },
+    { spaceId: 1, targetId: "t1", deleteCount: 0, insertText: "x".repeat(1001) },
+  ]) {
+    assert.equal((await worker.request("POST", "/input/text-delta", invalid)).status, 400);
+  }
+  assert.equal(
+    (await worker.request("POST", "/input/text-delta", { spaceId: 1, targetId: "missing", deleteCount: 0, insertText: "a" })).status,
+    404,
+  );
+
+  // Security invariant: CDP error never leaks secret typed text or raw CDP error message.
+  const secret = "TOP_SECRET_PASSWORD_DIRECT_INPUT";
+  await worker.failCdp("Input.insertText");
+  const failed = await worker.request("POST", "/input/text-delta", {
+    spaceId: 1, targetId: "t1", deleteCount: 0, insertText: secret,
+  });
+  assert.equal(failed.status, 500);
+  assert.deepEqual(failed.body, { error: "text_delta_failed" });
+  assert.equal(JSON.stringify(failed.body).includes(secret), false);
+  assert.equal(JSON.stringify(failed.body).includes("CDP_FORCED_FAILURE"), false);
+  assert.equal(worker.stderr().includes(secret), false);
+});
+
+test("identical consecutive screencast frames are deduplicated and dedup clears on emulation and capture", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  const events: WorkerEvent[] = [];
+  const sse = worker.openSse("spaceId=1&targetId=t1&format=webp&settleMs=240", events);
+  t.after(() => sse.close());
+  await waitFor(() => events.some((event) => event.type === "frame"), 5000, "initial frame");
+  const startCall = worker.calls().find((call) => call.method === "Page.startScreencast");
+  assert.equal(startCall?.params?.format, "webp");
+
+  const payloadA = "H".repeat(64) + "M".repeat(80) + "T".repeat(64);
+  const payloadMidDiff = "H".repeat(64) + "M".repeat(39) + "X" + "M".repeat(40) + "T".repeat(64);
+  const payloadB = "H".repeat(64) + "M".repeat(80) + "Z".repeat(64);
+
+  const countFrames = () => events.filter((event) => event.type === "frame").length;
+  const before = countFrames();
+
+  // First payloadA frame emits.
+  worker.emitFrame(payloadA, { mimeType: "image/webp", deviceWidth: 640, deviceHeight: 480 });
+  await waitFor(() => countFrames() === before + 1, 5000, "first payloadA frame");
+
+  // Two identical consecutive frames with same dimensions are skipped!
+  worker.emitFrame(payloadA, { mimeType: "image/webp", deviceWidth: 640, deviceHeight: 480 });
+  worker.emitFrame(payloadA, { mimeType: "image/webp", deviceWidth: 640, deviceHeight: 480 });
+  await sleep(100);
+  assert.equal(countFrames(), before + 1, "identical consecutive frames skip redundant SSE writes");
+
+  // Identical length + identical 64-byte head & tail but DIFFERENT middle bytes MUST NOT be dropped!
+  worker.emitFrame(payloadMidDiff, { mimeType: "image/webp", deviceWidth: 640, deviceHeight: 480 });
+  await waitFor(() => countFrames() === before + 2, 5000, "mid-frame diff must emit");
+
+  // Different tail emits immediately.
+  worker.emitFrame(payloadB, { mimeType: "image/webp", deviceWidth: 640, deviceHeight: 480 });
+  await waitFor(() => countFrames() === before + 3, 5000, "different tail frame");
+
+  // Same payload as last frame with different dimensions emits immediately.
+  worker.emitFrame(payloadB, { mimeType: "image/webp", deviceWidth: 390, deviceHeight: 660 });
+  await waitFor(() => countFrames() === before + 4, 5000, "different dimension frame");
+
+  // Emulation change clears dedup cache so capture() emits even if screenshot bytes match.
+  await worker.setFixedShot(payloadB);
+  const beforeEmulation = countFrames();
+  const emulated = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile&width=390&height=660");
+  assert.equal(emulated.status, 200);
+  await waitFor(() => countFrames() >= beforeEmulation + 1, 5000, "emulation capture clears dedup");
+});
+
+test("stopStream clears active emulation and detaches CDP session, and stale close never kills replacement stream", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  const events1: WorkerEvent[] = [];
+  const sse1 = worker.openSse("spaceId=1&targetId=t1", events1);
+  await waitFor(() => events1.some((event) => event.type === "frame"), 5000, "stream 1 frame");
+
+  // Enable mobile emulation on stream 1.
+  const mob = await worker.request("GET", "/emulation?spaceId=1&targetId=t1&preset=mobile");
+  assert.equal(mob.status, 200);
+  await waitFor(() => worker.count("Emulation.setDeviceMetricsOverride") === 1, 5000, "mobile override");
+
+  // Closing stream 1 clears Emulation.clearDeviceMetricsOverride BEFORE Target.detachFromTarget.
+  const clearBefore = worker.count("Emulation.clearDeviceMetricsOverride");
+  const detachBefore = worker.count("Target.detachFromTarget");
+  sse1.close();
+  await waitFor(() => worker.count("Target.detachFromTarget") === detachBefore + 1, 5000, "detach on stopStream");
+  assert.equal(worker.count("Emulation.clearDeviceMetricsOverride"), clearBefore + 1, "clears emulation on stopStream");
+  const allCalls = worker.calls();
+  const lastClearIdx = allCalls.map((c) => c.method).lastIndexOf("Emulation.clearDeviceMetricsOverride");
+  const lastDetachIdx = allCalls.map((c) => c.method).lastIndexOf("Target.detachFromTarget");
+  assert.ok(lastClearIdx >= 0 && lastDetachIdx > lastClearIdx, "clearDeviceMetricsOverride runs before detach");
+
+  // Opening a replacement stream on the same key stops the old stream without letting
+  // the old connection's close event kill the replacement stream!
+  const eventsA: WorkerEvent[] = [];
+  const sseA = worker.openSse("spaceId=1&targetId=t1", eventsA);
+  t.after(() => sseA.close());
+  await waitFor(() => eventsA.some((event) => event.type === "frame"), 5000, "stream A frame");
+
+  const eventsB: WorkerEvent[] = [];
+  const sseB = worker.openSse("spaceId=1&targetId=t1", eventsB);
+  t.after(() => sseB.close());
+  await waitFor(() => eventsB.some((event) => event.type === "frame"), 5000, "stream B frame");
+
+  // Explicitly close old sseA and verify replacement sseB stays alive and still receives frames!
+  sseA.close();
+  await sleep(100);
+  worker.emitFrame("REPLACEMENT_ALIVE", { mimeType: "image/jpeg", deviceWidth: 800, deviceHeight: 600 });
+  await waitFor(
+    () => eventsB.some((event) => event.type === "frame" && event.dataBase64 === "REPLACEMENT_ALIVE"),
+    5000, "replacement stream still alive after stale close",
+  );
+});
+
+test("parseSpaceId rejects null/empty/boolean/array and /input/text-delta rejects primitive JSON bodies with 400", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // parseSpaceId must not coerce null, "", false, true, or [] into spaceId 0.
+  for (const badSpace of [null, "", "   ", false, true, []]) {
+    const focusRes = await worker.request("POST", "/input/focus", { spaceId: badSpace, targetId: "t1" });
+    assert.equal(focusRes.status, 400, "rejects bad spaceId: " + JSON.stringify(badSpace));
+    const deltaRes = await worker.request("POST", "/input/text-delta", {
+      spaceId: badSpace, targetId: "t1", deleteCount: 0, insertText: "a",
+    });
+    assert.equal(deltaRes.status, 400, "delta rejects bad spaceId: " + JSON.stringify(badSpace));
+  }
+  assert.equal((await worker.request("GET", "/events?spaceId=&targetId=t1")).status, 400);
+
+  // Primitive or array JSON bodies on /input/text-delta return 400 (never 500).
+  for (const rawBody of ["null", "123", '"hello"', "true", "[]"]) {
+    const resp = await fetch(worker.base + "/input/text-delta", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + worker.token, "Content-Type": "application/json" },
+      body: rawBody,
+    });
+    assert.equal(resp.status, 400, "rejects primitive body: " + rawBody);
+  }
+});
+
+test("focusExpression scrolls editable elements into center view and ignores non-editable elements", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // x=0: password input (editable), x=3: checkbox (non-editable), x=2: textarea (editable), x=6: button (non-editable)
+  await worker.request("POST", "/input/tap", { spaceId: 1, targetId: "t1", x: 0, y: 10, clickCount: 1 });
+  await worker.request("POST", "/input/tap", { spaceId: 1, targetId: "t1", x: 3, y: 10, clickCount: 1 });
+  await worker.request("POST", "/input/tap", { spaceId: 1, targetId: "t1", x: 2, y: 10, clickCount: 1 });
+  await worker.request("POST", "/input/tap", { spaceId: 1, targetId: "t1", x: 6, y: 10, clickCount: 1 });
+
+  const scrolls = await worker.readScrollCalls();
+  assert.deepEqual(scrolls, [
+    { tagName: "INPUT", type: "PASSWORD", opts: { block: "center", inline: "nearest", behavior: "instant" } },
+    { tagName: "TEXTAREA", type: "", opts: { block: "center", inline: "nearest", behavior: "instant" } },
+  ]);
 });

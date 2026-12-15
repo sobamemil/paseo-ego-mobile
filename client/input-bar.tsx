@@ -6,7 +6,7 @@ import { copyText, Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import type { EgoFocusedInput, EgoInputEvent } from "../shared/contracts";
 import { applyFocus, hostnameFrom, initialDrawer } from "../shared/browser";
 import { IconButton } from "./browser-header";
-import { KeyboardDrawer } from "./keyboard-drawer";
+import { DirectKeyboard } from "./direct-keyboard";
 import { messages } from "./messages";
 
 export interface InputBarProps {
@@ -18,6 +18,7 @@ export interface InputBarProps {
   currentUrl: string;
   emulation: "desktop" | "mobile" | null;
   focusedInput: EgoFocusedInput | null;
+  focusResetSeq?: number;
   onNavigate(action: "back" | "forward" | "reload"): void;
   onGo(url: string): void;
   onInput(event: EgoInputEvent): Promise<boolean>;
@@ -30,7 +31,7 @@ export interface InputBarProps {
 
 export function InputBar({
   theme, compact, disabled, canGoBack, canGoForward, currentUrl, emulation,
-  focusedInput, onNavigate, onGo, onInput, onToggleEmulation, onNewTab, onResetZoom,
+  focusedInput, focusResetSeq = 0, onNavigate, onGo, onInput, onToggleEmulation, onNewTab, onResetZoom,
   onCancelPendingFocus,
 }: InputBarProps) {
   const { t } = useTranslation(messages);
@@ -42,11 +43,14 @@ export function InputBar({
   const open = drawer.mode !== "closed";
   const closeDrawer = () => {
     onCancelPendingFocus?.();
-    setDrawer(prev => ({ ...prev, mode: "closed" }));
+    setDrawer(initialDrawer);
   };
 
   useLayoutEffect(() => {
-    if (!focusedInput) return;
+    if (!focusedInput) {
+      setDrawer(prev => prev.mode === "auto" ? initialDrawer : { ...prev, field: null, masked: false });
+      return;
+    }
     if (focusedInput.editable) setAddress(null);
     setDrawer(prev => applyFocus(prev, focusedInput));
   }, [focusedInput]);
@@ -81,66 +85,65 @@ export function InputBar({
 
   return (
     <View style={{ flexShrink: 0 }}>
-      {open && <KeyboardDrawer theme={theme} state={drawer} setState={setDrawer}
-        disabled={disabled} onInput={onInput} onClose={closeDrawer} />}
-      <View style={{
-        height: 52, paddingHorizontal: compact ? 6 : 14, gap: compact ? 2 : 8,
-        backgroundColor: c.surface1, borderTopWidth: 1, borderTopColor: c.border,
-        flexDirection: "row", alignItems: "center",
-      }}>
-        {address !== null ? (
-          <>
-            <TextInput autoFocus selectTextOnFocus value={address} onChangeText={setAddress}
-              onSubmitEditing={submitAddress} autoCapitalize="none" autoCorrect={false}
-              keyboardType="url" returnKeyType="go" placeholder={t("addressPlaceholder")}
-              placeholderTextColor={c.foregroundMuted} accessibilityLabel={t("addressPlaceholder")}
-              style={[pill, { borderColor: c.accent, paddingHorizontal: 12, color: c.foreground, fontSize: 16 }]} />
-            <Pressable accessibilityRole="button" onPress={submitAddress}
-              style={{ minWidth: 44, minHeight: 40, alignItems: "center", justifyContent: "center" }}>
-              <Text style={{ color: c.accent, fontWeight: "600" }}>{t("go")}</Text>
-            </Pressable>
-            <IconButton theme={theme} label={t("cancel")} icon="X" onPress={() => setAddress(null)} />
-          </>
-        ) : (
-          <>
-            <IconButton theme={theme} label={t("back")} icon="ChevronLeft" size={23}
-              disabled={disabled || !canGoBack} onPress={() => onNavigate("back")} />
-            <IconButton theme={theme} label={t("forward")} icon="ChevronRight" size={23}
-              disabled={disabled || !canGoForward} onPress={() => onNavigate("forward")} />
-            <View style={pill}>
-              <Pressable accessibilityRole="button" accessibilityLabel={t("addressPlaceholder")}
-                disabled={disabled} onPress={() => {
-                  closeDrawer();
-                  onCancelPendingFocus?.();
-                  setAddress(currentUrl);
-                }}
-                style={{
-                  flex: 1, height: 40, flexDirection: "row", gap: 5, alignItems: "center",
-                  justifyContent: "center", paddingLeft: 10,
-                }}>
-                {/^https:\/\//i.test(currentUrl) && <Icon name="Lock" size={12} color={c.foregroundMuted} />}
-                <Text numberOfLines={1} style={{
-                  color: currentUrl ? c.foreground : c.foregroundMuted, flexShrink: 1, fontSize: 14,
-                }}>
-                  {hostnameFrom(currentUrl) || t("addressPlaceholder")}
-                </Text>
+      {open && address === null ? (
+        <DirectKeyboard theme={theme} state={drawer} setState={setDrawer}
+          disabled={disabled} resetSeq={focusResetSeq} onInput={onInput} onClose={closeDrawer} />
+      ) : (
+        <View style={{
+          height: 52, paddingHorizontal: compact ? 6 : 14, gap: compact ? 2 : 8,
+          backgroundColor: c.surface1, borderTopWidth: 1, borderTopColor: c.border,
+          flexDirection: "row", alignItems: "center",
+        }}>
+          {address !== null ? (
+            <>
+              <TextInput autoFocus selectTextOnFocus value={address} onChangeText={setAddress}
+                onSubmitEditing={submitAddress} autoCapitalize="none" autoCorrect={false}
+                keyboardType="url" returnKeyType="go" placeholder={t("addressPlaceholder")}
+                placeholderTextColor={c.foregroundMuted} accessibilityLabel={t("addressPlaceholder")}
+                style={[pill, { borderColor: c.accent, paddingHorizontal: 12, color: c.foreground, fontSize: 16 }]} />
+              <Pressable accessibilityRole="button" onPress={submitAddress}
+                style={{ minWidth: 44, minHeight: 40, alignItems: "center", justifyContent: "center" }}>
+                <Text style={{ color: c.accent, fontWeight: "600" }}>{t("go")}</Text>
               </Pressable>
-              <IconButton theme={theme} label={t("reload")} icon="RotateCw" size={16}
-                disabled={disabled} onPress={() => onNavigate("reload")} />
-            </View>
-            <IconButton theme={theme} label={t("keyboard")} icon="Keyboard" selected={open}
-              disabled={disabled} onPress={() => {
-                if (open) {
-                  closeDrawer();
-                } else {
+              <IconButton theme={theme} label={t("cancel")} icon="X" onPress={() => setAddress(null)} />
+            </>
+          ) : (
+            <>
+              <IconButton theme={theme} label={t("back")} icon="ChevronLeft" size={23}
+                disabled={disabled || !canGoBack} onPress={() => onNavigate("back")} />
+              <IconButton theme={theme} label={t("forward")} icon="ChevronRight" size={23}
+                disabled={disabled || !canGoForward} onPress={() => onNavigate("forward")} />
+              <View style={pill}>
+                <Pressable accessibilityRole="button" accessibilityLabel={t("addressPlaceholder")}
+                  disabled={disabled} onPress={() => {
+                    closeDrawer();
+                    onCancelPendingFocus?.();
+                    setAddress(currentUrl);
+                  }}
+                  style={{
+                    flex: 1, height: 40, flexDirection: "row", gap: 5, alignItems: "center",
+                    justifyContent: "center", paddingLeft: 10,
+                  }}>
+                  {/^https:\/\//i.test(currentUrl) && <Icon name="Lock" size={12} color={c.foregroundMuted} />}
+                  <Text numberOfLines={1} style={{
+                    color: currentUrl ? c.foreground : c.foregroundMuted, flexShrink: 1, fontSize: 14,
+                  }}>
+                    {hostnameFrom(currentUrl) || t("addressPlaceholder")}
+                  </Text>
+                </Pressable>
+                <IconButton theme={theme} label={t("reload")} icon="RotateCw" size={16}
+                  disabled={disabled} onPress={() => onNavigate("reload")} />
+              </View>
+              <IconButton theme={theme} label={t("keyboard")} icon="Keyboard" selected={open}
+                disabled={disabled} onPress={() => {
                   onCancelPendingFocus?.();
-                  setDrawer(prev => ({ ...prev, mode: "manual" }));
-                }
-              }} />
-            <IconButton theme={theme} label={t("more")} icon="MoreHorizontal" onPress={() => setMore(true)} />
-          </>
-        )}
-      </View>
+                  setDrawer(prev => ({ ...prev, mode: "manual", masked: prev.field?.inputType === "password" }));
+                }} />
+              <IconButton theme={theme} label={t("more")} icon="MoreHorizontal" onPress={() => setMore(true)} />
+            </>
+          )}
+        </View>
+      )}
       <Modal title={t("more")} open={more} onOpenChange={setMore}>
         <Modal.Content contentContainerStyle={{ gap: 0, padding: 16 }}>
           {actions.map(({ icon, title, run, disabled }, index) => (

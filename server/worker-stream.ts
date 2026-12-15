@@ -5,40 +5,69 @@ export const streamSource = String.raw`
   const STATE_SETTLE_MS = 600;
   const streams = new Map();
 
-  function stopStream(key) {
+  function stopStream(key, expectedStream) {
     const stream = streams.get(key);
     if (!stream || stream.stopping) return Promise.resolve();
+    if (expectedStream && stream !== expectedStream) return Promise.resolve();
     stream.stopping = true;
     streams.delete(key);
-    clearInterval(stream.settleTimer);
+    if (stream.settleTimer) {
+      clearTimeout(stream.settleTimer);
+      stream.settleTimer = null;
+    }
+    if (stream.nudgeTimer) {
+      clearTimeout(stream.nudgeTimer);
+      stream.nudgeTimer = null;
+    }
     if (stream.stateSettleTimer) {
       clearTimeout(stream.stateSettleTimer);
       stream.stateSettleTimer = null;
     }
+    stream.lastFrameData = "";
     eventHandlers.delete(stream.handler);
     const finish = () => {
       try { stream.res.end(); } catch {}
     };
-    if (stream.sessionId) {
-      return sendCDP(stream.spaceId, "Page.stopScreencast", {}, stream.sessionId)
-        .catch(() => {}).then(finish);
+    // If openStream is still awaiting attach/startScreencast, let abandon()
+    // perform the single ordered stop + emulation clear + detach cleanly.
+    if (stream.attaching) {
+      finish();
+      return Promise.resolve();
+    }
+    const sessionId = stream.sessionId;
+    stream.sessionId = null;
+    if (sessionId) {
+      const spaceId = stream.spaceId;
+      return (async () => {
+        await sendCDP(spaceId, "Page.stopScreencast", {}, sessionId).catch(() => {});
+        const emu = activeEmulations.get(key);
+        if (emu && emu.sessionId === sessionId) {
+          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId).catch(() => {});
+          activeEmulations.delete(key);
+        }
+        await sendCDP(spaceId, "Target.detachFromTarget", { sessionId }).catch(() => {});
+      })().then(finish);
     }
     finish();
     return Promise.resolve();
   }
 
-  async function openStream(spaceId, targetId, format, quality, maxWidth, maxHeight, res) {
+  async function openStream(spaceId, targetId, format, quality, maxWidth, maxHeight, settleMs, res) {
     const key = spaceId + ":" + targetId;
+    const activeSettleMs = typeof settleMs === "number" && settleMs > 0
+      ? settleMs : SETTLE_AFTER_FRAME_MS;
     if (streams.has(key)) await stopStream(key);
     const stream = {
       spaceId, targetId, key,
       res, sessionId: null, sequence: 0,
       attachAt: 0, lastFrameAt: 0,
-      handler: null, settleTimer: null, stateSettleTimer: null, stopping: false,
+      handler: null, settleTimer: null, nudgeTimer: null, stateSettleTimer: null,
+      attaching: true, stopping: false,
       lastWidth: 0, lastHeight: 0,
+      lastFrameData: "",
       emulation: (activeEmulations.get(key) && activeEmulations.get(key).preset) || null,
       initialCaptured: false, settledSeq: 0, captureInFlight: false, capturePending: false,
-      sendState: null, capture: null,
+      sendState: null, capture: null, nudgeCapture: null, clearDedup: null,
     };
     streams.set(key, stream);
 
@@ -53,7 +82,7 @@ export const streamSource = String.raw`
         if (!ok) congested = true;
         return ok;
       } catch {
-        stopStream(stream.key);
+        void stopStream(stream.key, stream);
         return false;
       }
     };
@@ -73,13 +102,39 @@ export const streamSource = String.raw`
         writeEvent(next);
       }
     });
-    res.on("close", () => { stopStream(stream.key); });
-    res.on("error", () => { stopStream(stream.key); });
+    res.on("close", () => { void stopStream(stream.key, stream); });
+    res.on("error", () => { void stopStream(stream.key, stream); });
+    const clearFrameDedup = () => {
+      stream.lastFrameData = "";
+    };
+    const clearSettleTimer = () => {
+      if (stream.settleTimer) {
+        clearTimeout(stream.settleTimer);
+        stream.settleTimer = null;
+      }
+    };
+    const clearNudgeTimer = () => {
+      if (stream.nudgeTimer) {
+        clearTimeout(stream.nudgeTimer);
+        stream.nudgeTimer = null;
+      }
+    };
     const pushFrame = (data, mimeType, width, height) => {
+      const resolvedWidth = width > 0 ? width : stream.lastWidth;
+      const resolvedHeight = height > 0 ? height : stream.lastHeight;
+      if (
+        data.length > 0 &&
+        resolvedWidth === stream.lastWidth &&
+        resolvedHeight === stream.lastHeight &&
+        data === stream.lastFrameData
+      ) {
+        return false;
+      }
       if (width > 0 && height > 0) {
         stream.lastWidth = width;
         stream.lastHeight = height;
       }
+      stream.lastFrameData = data;
       stream.sequence += 1;
       stream.lastFrameAt = Date.now();
       send({
@@ -87,10 +142,11 @@ export const streamSource = String.raw`
         sequence: stream.sequence,
         mimeType: mimeType,
         dataBase64: data,
-        width: width > 0 ? width : stream.lastWidth,
-        height: height > 0 ? height : stream.lastHeight,
+        width: resolvedWidth,
+        height: resolvedHeight,
         capturedAt: stream.lastFrameAt,
       });
+      return true;
     };
     const ensureViewportSize = async () => {
       if (stream.lastWidth > 0 && stream.lastHeight > 0) return;
@@ -107,6 +163,7 @@ export const streamSource = String.raw`
     };
     const capture = async () => {
       if (stream.stopping) return;
+      clearNudgeTimer();
       if (stream.captureInFlight) {
         stream.capturePending = true;
         return;
@@ -120,12 +177,11 @@ export const streamSource = String.raw`
         const result = await sendCDP(spaceId, "Page.captureScreenshot", {
           format, quality, fromSurface: true,
         }, stream.sessionId);
-        // Mark the sequence about to be pushed as settled so this very
-        // capture does not re-trigger another settle capture.
-        stream.settledSeq = stream.sequence + 1;
         if (!stream.stopping && result && typeof result.data === "string") {
+          clearFrameDedup();
           pushFrame(result.data, format === "jpeg" ? "image/jpeg" : "image/webp",
             captureWidth, captureHeight);
+          stream.settledSeq = stream.sequence;
         }
       } catch {
       } finally {
@@ -135,6 +191,29 @@ export const streamSource = String.raw`
           void capture();
         }
       }
+    };
+    const scheduleSettle = (ms) => {
+      if (stream.stopping) return;
+      clearSettleTimer();
+      stream.settleTimer = setTimeout(() => {
+        stream.settleTimer = null;
+        if (stream.stopping) return;
+        if (stream.lastFrameAt === 0 && !stream.initialCaptured) {
+          stream.initialCaptured = true;
+          void capture();
+        } else if (stream.lastFrameAt > 0 && stream.settledSeq < stream.sequence) {
+          stream.settledSeq = stream.sequence;
+          void capture();
+        }
+      }, ms);
+    };
+    const nudgeCapture = () => {
+      if (stream.stopping) return;
+      clearNudgeTimer();
+      stream.nudgeTimer = setTimeout(() => {
+        stream.nudgeTimer = null;
+        if (!stream.stopping) void capture();
+      }, NUDGE_CAPTURE_MS);
     };
 
     // JavaScript dialogs pause the renderer. Show them from cached state without
@@ -171,6 +250,7 @@ export const streamSource = String.raw`
       } catch { /* The target can navigate during evaluation. */ }
     };
     const scheduleDelayedState = () => {
+      if (stream.stopping) return;
       if (stream.stateSettleTimer) clearTimeout(stream.stateSettleTimer);
       stream.stateSettleTimer = setTimeout(() => {
         stream.stateSettleTimer = null;
@@ -180,9 +260,11 @@ export const streamSource = String.raw`
 
     stream.sendState = sendState;
     stream.capture = capture;
+    stream.nudgeCapture = nudgeCapture;
+    stream.clearDedup = clearFrameDedup;
 
     stream.handler = (msg) => {
-      if (!msg || msg.sessionId !== stream.sessionId) return;
+      if (stream.stopping || !msg || msg.sessionId !== stream.sessionId) return;
       if (msg.method === "Page.screencastFrame") {
         const params = msg.params || {};
         // ACK first, always, so the stream never stalls (G3).
@@ -190,9 +272,13 @@ export const streamSource = String.raw`
           sessionId: params.sessionId,
         }, stream.sessionId).catch(() => {});
         const metadata = params.metadata || {};
-        pushFrame(String(params.data || ""),
+        const pushed = pushFrame(String(params.data || ""),
           String(metadata.mimeType || (format === "jpeg" ? "image/jpeg" : "image/webp")),
           Number(metadata.deviceWidth) || 0, Number(metadata.deviceHeight) || 0);
+        if (pushed) {
+          clearNudgeTimer();
+          scheduleSettle(activeSettleMs);
+        }
       } else if (msg.method === "Page.javascriptDialogOpening") {
         const params = msg.params || {};
         stream.dialog = {
@@ -219,20 +305,30 @@ export const streamSource = String.raw`
     // session, the event handler, or the settle timers.
     const cancelled = () => stream.stopping || streams.get(key) !== stream;
     const abandon = async (screencast) => {
+      stream.attaching = false;
       stream.stopping = true;
       if (streams.get(key) === stream) streams.delete(key);
-      clearInterval(stream.settleTimer);
+      clearSettleTimer();
+      clearNudgeTimer();
       if (stream.stateSettleTimer) {
         clearTimeout(stream.stateSettleTimer);
         stream.stateSettleTimer = null;
       }
+      stream.lastFrameData = "";
       eventHandlers.delete(stream.handler);
-      if (screencast && stream.sessionId) {
-        await sendCDP(spaceId, "Page.stopScreencast", {}, stream.sessionId).catch(() => {});
+      const sessionId = stream.sessionId;
+      stream.sessionId = null;
+      if (screencast && sessionId) {
+        await sendCDP(spaceId, "Page.stopScreencast", {}, sessionId).catch(() => {});
       }
-      if (stream.sessionId) {
+      if (sessionId) {
+        const emu = activeEmulations.get(key);
+        if (emu && emu.sessionId === sessionId) {
+          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId).catch(() => {});
+          activeEmulations.delete(key);
+        }
         await sendCDP(spaceId, "Target.detachFromTarget",
-          { sessionId: stream.sessionId }).catch(() => {});
+          { sessionId }).catch(() => {});
       }
       try { stream.res.end(); } catch {}
       return stream;
@@ -246,8 +342,9 @@ export const streamSource = String.raw`
       });
       if (cancelled()) return await abandon(false);
       if (!targetOwned) {
+        stream.attaching = false;
         send({ type: "error", code: "target_not_in_space", message: "target not in space" });
-        await stopStream(key);
+        await stopStream(key, stream);
         return stream;
       }
       const attached = await sendCDP(spaceId, "Target.attachToTarget", {
@@ -265,25 +362,15 @@ export const streamSource = String.raw`
         everyNthFrame: 1,
       }, stream.sessionId);
       if (cancelled()) return await abandon(true);
+      stream.attaching = false;
       void sendState();
-      // Static-page crispness (G3): one capture when frames are absent and
-      // one more after screencast activity settles; never spam captures.
-      stream.settleTimer = setInterval(() => {
-        if (stream.stopping) return;
-        const now = Date.now();
-        if (stream.lastFrameAt === 0 && !stream.initialCaptured
-            && now - stream.attachAt > SETTLE_FIRST_MS) {
-          stream.initialCaptured = true;
-          void capture();
-        } else if (stream.lastFrameAt > 0 && stream.settledSeq < stream.sequence
-            && now - stream.lastFrameAt > SETTLE_AFTER_FRAME_MS) {
-          stream.settledSeq = stream.sequence;
-          void capture();
-        }
-      }, SETTLE_TICK_MS);
+      // Event-driven one-shot settle capture: fires once when initial frames are
+      // absent, and only re-arms when new screencast frames arrive (0% idle CPU).
+      scheduleSettle(SETTLE_FIRST_MS);
     } catch (err) {
+      stream.attaching = false;
       send({ type: "error", code: "attach", message: String((err && err.message) || err) });
-      await stopStream(key);
+      await stopStream(key, stream);
     }
     return stream;
   }

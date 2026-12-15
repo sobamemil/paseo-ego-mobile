@@ -5,7 +5,7 @@ import { z } from "zod";
 export const EgoMobileSettingsSchema = z.object({
   /** Absolute path to the ego-browser binary. Empty means resolve from PATH. */
   egoBrowserPath: z.string().default(""),
-  frameFormat: z.enum(["webp", "jpeg"]).default("webp"),
+  frameFormat: z.enum(["webp", "jpeg"]).default("jpeg"),
   quality: z.enum(["low", "medium", "high"]).default("medium"),
   notifyOnHandoff: z.boolean().default(true),
   handoffPollSeconds: z.number().int().min(3).max(60).default(5),
@@ -22,9 +22,9 @@ export const egoMobileSettings = defineSettings({
   schema: EgoMobileSettingsSchema,
 });
 
-/** CDP quality knobs derived from the shared quality preset. */
-export const QUALITY_CDP: Record<EgoMobileSettings["quality"], { stream: number; settle: number }> = {
-  low: { stream: 35, settle: 55 },
-  medium: { stream: 60, settle: 80 },
-  high: { stream: 85, settle: 95 },
+/** Crisp low-latency JPEG encoding quality and settle timings per preset. */
+export const QUALITY_MAP: Record<EgoMobileSettings["quality"], { quality: number; settleMs: number }> = {
+  low: { quality: 52, settleMs: 360 },
+  medium: { quality: 68, settleMs: 240 },
+  high: { quality: 82, settleMs: 180 },
 };

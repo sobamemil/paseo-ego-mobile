@@ -10,7 +10,7 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 4;
+export const WORKER_SCRIPT_VERSION = 5;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
@@ -22,6 +22,9 @@ const focusExpression = String.raw`(() => {
   const excluded = ["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color", "hidden"];
   const editable = el?.tagName === "TEXTAREA" || el?.isContentEditable === true ||
     (el?.tagName === "INPUT" && !excluded.includes(type));
+  if (editable && typeof el?.scrollIntoView === "function") {
+    try { el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch {}
+  }
   const inputType = ${JSON.stringify(inputTypes)}.includes(type) ? type : "text";
   const hint = el?.placeholder;
   const placeholder = typeof hint === "string" && hint.trim() ? hint.slice(0, 60) : null;
@@ -36,8 +39,8 @@ export function buildWorkerScript(): string {
 const IDLE_CHECK_MS = 5000;
 const CDP_TIMEOUT_MS = 15000;
 const SETTLE_FIRST_MS = 180;
-const SETTLE_AFTER_FRAME_MS = 280;
-const SETTLE_TICK_MS = 100;
+const SETTLE_AFTER_FRAME_MS = 240;
+const NUDGE_CAPTURE_MS = 80;
 
 async function main() {
   const fs = await import("node:fs/promises");
@@ -87,8 +90,14 @@ ${cdpSource}
   }
 
   function parseSpaceId(raw) {
-    const n = Number(raw);
-    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+    if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) && n >= 0 ? n : null;
+    }
+    return null;
   }
 
   function parseTargetId(raw) {
@@ -118,16 +127,15 @@ ${cdpSource}
     return sessionId ? { sessionId, ephemeral: true } : null;
   }
 
-  async function resolveTargetSessionUnlocked(spaceId, targetId) {
-    const resolved = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
-    return resolved ? resolved.sessionId : null;
-  }
-
   async function clearSpaceEmulationsUnlocked(spaceId) {
     for (const [key, entry] of [...activeEmulations.entries()]) {
       if (entry.spaceId !== spaceId) continue;
       await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, entry.sessionId)
         .catch(() => {});
+      if (entry.ephemeral && entry.sessionId) {
+        await sendCDP(spaceId, "Target.detachFromTarget", { sessionId: entry.sessionId })
+          .catch(() => {});
+      }
       activeEmulations.delete(key);
     }
   }
@@ -212,32 +220,47 @@ ${streamSource}
       }
 ${spaceRoutes}
       if (method === "POST" && pathname === "/input/tap") {
-        const body = await readBody(req);
-        const { spaceId, x, y, clickCount } = body;
+        let body;
+        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid tap" });
+          return;
+        }
+        const spaceId = parseSpaceId(body.spaceId);
+        const { x, y, clickCount } = body;
         const targetId = parseTargetId(body.targetId);
-        if (!Number.isSafeInteger(spaceId) || spaceId < 0 || !targetId ||
+        if (spaceId === null || !targetId ||
             !Number.isFinite(x) || !Number.isFinite(y) || ![1, 2].includes(clickCount)) {
           sendJson(res, 400, { error: "invalid tap" });
           return;
         }
         const outcome = await withSpace(spaceId, async () => {
-          const session = await resolveTargetSessionUnlocked(spaceId, targetId);
-          if (!session) return { status: 404, body: { error: "target_not_in_space" } };
-          // The first tap of a double tap already dispatched click 1 on its
-          // release, so only this one press/release pair is sent, carrying
-          // clickCount (2 for a double tap's second click).
-          const mouse = { x, y, button: "left", clickCount };
-          await sendCDP(spaceId, "Input.dispatchMouseEvent",
-            { ...mouse, type: "mousePressed", buttons: 1 }, session);
-          await sendCDP(spaceId, "Input.dispatchMouseEvent",
-            { ...mouse, type: "mouseReleased", buttons: 0 }, session);
-          return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, session) } };
+          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+          try {
+            // The first tap of a double tap already dispatched click 1 on its
+            // release, so only this one press/release pair is sent, carrying
+            // clickCount (2 for a double tap's second click).
+            const mouse = { x, y, button: "left", clickCount };
+            await sendCDP(spaceId, "Input.dispatchMouseEvent",
+              { ...mouse, type: "mousePressed", buttons: 1 }, sessionInfo.sessionId);
+            await sendCDP(spaceId, "Input.dispatchMouseEvent",
+              { ...mouse, type: "mouseReleased", buttons: 0 }, sessionInfo.sessionId);
+            return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, sessionInfo.sessionId) } };
+          } finally {
+            await detachEphemeralSession(spaceId, sessionInfo);
+          }
         });
         sendJson(res, outcome.status, outcome.body);
         return;
       }
       if (method === "POST" && pathname === "/input/focus") {
-        const body = await readBody(req);
+        let body;
+        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid focus probe" });
+          return;
+        }
         const spaceId = parseSpaceId(body.spaceId);
         const targetId = parseTargetId(body.targetId);
         if (spaceId === null || !targetId) {
@@ -245,9 +268,67 @@ ${spaceRoutes}
           return;
         }
         const outcome = await withSpace(spaceId, async () => {
-          const session = await resolveTargetSessionUnlocked(spaceId, targetId);
-          if (!session) return { status: 404, body: { error: "target_not_in_space" } };
-          return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, session) } };
+          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+          try {
+            return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, sessionInfo.sessionId) } };
+          } finally {
+            await detachEphemeralSession(spaceId, sessionInfo);
+          }
+        });
+        sendJson(res, outcome.status, outcome.body);
+        return;
+      }
+      if (method === "POST" && pathname === "/input/text-delta") {
+        let body;
+        try { body = await readBody(req); } catch { sendJson(res, 400, { error: "invalid_json" }); return; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid text delta" });
+          return;
+        }
+        const spaceId = parseSpaceId(body.spaceId);
+        const targetId = parseTargetId(body.targetId);
+        const deleteCount = body.deleteCount;
+        const insertText = body.insertText;
+        if (spaceId === null || !targetId ||
+            typeof deleteCount !== "number" || !Number.isInteger(deleteCount) ||
+            deleteCount < 0 || deleteCount > 200 ||
+            typeof insertText !== "string" || insertText.length > 1000) {
+          sendJson(res, 400, { error: "invalid text delta" });
+          return;
+        }
+        const outcome = await withSpace(spaceId, async () => {
+          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+          try {
+            const backspaceKey = {
+              key: "Backspace",
+              code: "Backspace",
+              windowsVirtualKeyCode: 8,
+              nativeVirtualKeyCode: 8,
+            };
+            for (let i = 0; i < deleteCount; i += 1) {
+              await sendCDP(spaceId, "Input.dispatchKeyEvent",
+                { type: "rawKeyDown", ...backspaceKey }, sessionInfo.sessionId);
+              await sendCDP(spaceId, "Input.dispatchKeyEvent",
+                { type: "keyUp", ...backspaceKey }, sessionInfo.sessionId);
+            }
+            if (insertText.length > 0) {
+              await sendCDP(spaceId, "Input.insertText", { text: insertText }, sessionInfo.sessionId);
+            }
+            if (deleteCount > 0 || insertText.length > 0) {
+              const stream = streams.get(spaceId + ":" + targetId);
+              if (stream && typeof stream.nudgeCapture === "function") {
+                stream.nudgeCapture();
+              }
+            }
+            return { status: 200, body: { ok: true } };
+          } catch {
+            // Never log or echo raw CDP errors that might contain user input.
+            return { status: 500, body: { error: "text_delta_failed" } };
+          } finally {
+            await detachEphemeralSession(spaceId, sessionInfo);
+          }
         });
         sendJson(res, outcome.status, outcome.body);
         return;

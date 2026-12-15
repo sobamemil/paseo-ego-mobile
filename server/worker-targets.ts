@@ -20,16 +20,22 @@ export const targetRoutes = String.raw`
         }
         const outcome = await withSpace(spaceId, async () => {
           let sessionId = body.sessionId;
+          let sessionInfo = null;
           if (targetId !== null) {
-            sessionId = await resolveTargetSessionUnlocked(spaceId, targetId);
-            if (sessionId === null) {
+            sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+            if (!sessionInfo) {
               return { status: 404, body: { error: "target_not_in_space" } };
             }
+            sessionId = sessionInfo.sessionId;
           } else {
             await ego.useTaskSpace(spaceId);
           }
-          const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId);
-          return { status: 200, body: { result: result === undefined ? null : result } };
+          try {
+            const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId);
+            return { status: 200, body: { result: result === undefined ? null : result } };
+          } finally {
+            await detachEphemeralSession(spaceId, sessionInfo);
+          }
         });
         sendJson(res, outcome.status, outcome.body);
         return;
@@ -57,25 +63,44 @@ export const targetRoutes = String.raw`
           ? Math.min(2400, Math.max(320, Math.round(rawHeight))) : 660;
         const key = spaceId + ":" + targetId;
         const outcome = await withSpace(spaceId, async () => {
-          const sessionId = await resolveTargetSessionUnlocked(spaceId, targetId);
-          if (sessionId === null) {
-            return { status: 404, body: { error: "target_not_in_space" } };
-          }
           if (preset === "mobile") {
+            const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+            if (!sessionInfo) {
+              return { status: 404, body: { error: "target_not_in_space" } };
+            }
             await sendCDP(spaceId, "Emulation.setDeviceMetricsOverride", {
-              width: mobileWidth, height: mobileHeight, deviceScaleFactor: 2, mobile: true,
-            }, sessionId);
-            activeEmulations.set(key, { spaceId, targetId, sessionId, preset: "mobile" });
+              width: mobileWidth, height: mobileHeight, deviceScaleFactor: 1.5, mobile: true,
+            }, sessionInfo.sessionId);
+            const prevEmu = activeEmulations.get(key);
+            if (prevEmu && prevEmu.ephemeral && prevEmu.sessionId && prevEmu.sessionId !== sessionInfo.sessionId) {
+              await sendCDP(spaceId, "Target.detachFromTarget", { sessionId: prevEmu.sessionId }).catch(() => {});
+            }
+            activeEmulations.set(key, {
+              spaceId, targetId, sessionId: sessionInfo.sessionId, preset: "mobile", ephemeral: sessionInfo.ephemeral,
+            });
             const stream = streams.get(key);
             if (stream) {
               stream.emulation = "mobile";
               stream.lastWidth = mobileWidth;
               stream.lastHeight = mobileHeight;
+              stream.clearDedup?.();
               stream.sendState();
               stream.capture();
             }
-          } else {
-            await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId)
+            return { status: 200, body: { ok: true, preset } };
+          }
+
+          // Clear on the exact session that owns activeEmulations if present;
+          // otherwise resolve and detach any ephemeral session cleanly.
+          const existingEmu = activeEmulations.get(key);
+          const sessionInfo = existingEmu && existingEmu.sessionId
+            ? { sessionId: existingEmu.sessionId, ephemeral: Boolean(existingEmu.ephemeral) }
+            : await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+          if (!sessionInfo) {
+            return { status: 404, body: { error: "target_not_in_space" } };
+          }
+          try {
+            await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionInfo.sessionId)
               .catch(() => {});
             activeEmulations.delete(key);
             const stream = streams.get(key);
@@ -84,11 +109,14 @@ export const targetRoutes = String.raw`
               // Reset so the next capture re-reads real CSS viewport dimensions.
               stream.lastWidth = 0;
               stream.lastHeight = 0;
+              stream.clearDedup?.();
               stream.sendState();
               stream.capture();
             }
+            return { status: 200, body: { ok: true, preset } };
+          } finally {
+            await detachEphemeralSession(spaceId, sessionInfo);
           }
-          return { status: 200, body: { ok: true, preset } };
         });
         sendJson(res, outcome.status, outcome.body);
         return;
@@ -98,8 +126,11 @@ export const targetRoutes = String.raw`
         const targetId = parseTargetId(url.searchParams.get("targetId"));
         if (spaceId === null) { sendJson(res, 400, { error: "invalid spaceId" }); return; }
         if (targetId === null) { sendJson(res, 400, { error: "invalid targetId" }); return; }
-        const format = url.searchParams.get("format") === "jpeg" ? "jpeg" : "webp";
-        const quality = Math.min(100, Math.max(1, Number(url.searchParams.get("quality")) || 60));
+        const format = url.searchParams.get("format") === "webp" ? "webp" : "jpeg";
+        const quality = Math.min(100, Math.max(1, Number(url.searchParams.get("quality")) || 68));
+        const rawSettleMs = Number(url.searchParams.get("settleMs"));
+        const settleMs = Number.isFinite(rawSettleMs) && rawSettleMs >= 50
+          ? Math.min(2000, Math.round(rawSettleMs)) : SETTLE_AFTER_FRAME_MS;
         const maxWidth = Number(url.searchParams.get("maxWidth")) || 0;
         const maxHeight = Number(url.searchParams.get("maxHeight")) || 0;
         res.writeHead(200, {
@@ -109,8 +140,10 @@ export const targetRoutes = String.raw`
           "X-Accel-Buffering": "no",
         });
         res.write(": connected\n\n");
-        const stream = await openStream(spaceId, targetId, format, quality, maxWidth, maxHeight, res);
-        req.on("close", () => { stopStream(stream.key); });
+        const stream = await openStream(spaceId, targetId, format, quality, maxWidth, maxHeight, settleMs, res);
+        if (!stream.stopping) {
+          req.on("close", () => { void stopStream(stream.key, stream); });
+        }
         return;
       }
 `;

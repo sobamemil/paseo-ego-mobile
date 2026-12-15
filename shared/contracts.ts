@@ -169,6 +169,11 @@ export const EgoInputEventSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("rightClick"), x: z.number(), y: z.number() }),
   z.object({ kind: z.literal("wheel"), deltaX: z.number(), deltaY: z.number() }),
   z.object({ kind: z.literal("insertText"), text: z.string() }),
+  z.object({
+    kind: z.literal("textDelta"),
+    deleteCount: z.number().int().min(0).max(200),
+    insertText: z.string().max(1000),
+  }),
   z.object({ kind: z.literal("keyPress"), key: z.string() }),
   z.object({
     kind: z.literal("dialog"),

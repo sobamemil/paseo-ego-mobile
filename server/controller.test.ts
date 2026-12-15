@@ -7,7 +7,7 @@ import type { EgoMobileSettings } from "../shared/settings";
 
 const SETTINGS: EgoMobileSettings = {
   egoBrowserPath: "",
-  frameFormat: "webp",
+  frameFormat: "jpeg",
   quality: "medium",
   notifyOnHandoff: true,
   handoffPollSeconds: 5,
@@ -260,8 +260,11 @@ test("openStream multiplexes subscribers and closes the worker stream on last le
     { spaceId: 1, targetId: "t1", quality: "medium" },
     (event) => eventsB.push(event),
   );
-  // Only one worker SSE for the shared room.
+  // Only one worker SSE for the shared room, forwarding JPEG format, quality, and settleMs.
   assert.equal(fake.streams.length, 1);
+  assert.equal(fake.streams[0].query.format, "jpeg");
+  assert.equal(fake.streams[0].query.quality, 68);
+  assert.equal(fake.streams[0].query.settleMs, 240);
   closeA();
   assert.equal(fake.streams[0].closed, false, "stream stays while a subscriber remains");
   closeB();
@@ -561,4 +564,68 @@ test("inline submitForm rejects when controlled (space_in_use) and marks selfRel
   assert.equal(blocked.completed, false);
   assert.equal(blocked.reason, "space_in_use");
   assert.equal(fake.calls.length, beforeCalls, "never forwards inline submit while controlled");
+});
+
+test("textDelta input enforces control lease, dispatches to /input/text-delta, and sanitizes errors", async () => {
+  const fake = fakeBridge();
+  const controller = controllerWith(fake.bridge);
+
+  // Without control lease, textDelta is refused and never forwarded.
+  const unowned = await controller.input({
+    spaceId: 1,
+    targetId: "t1",
+    event: { kind: "textDelta", deleteCount: 1, insertText: "secret" },
+  });
+  assert.equal(unowned.ok, false);
+  assert.equal(unowned.reason, "control lease required");
+  assert.equal(fake.calls.length, 0);
+
+  // With control lease, dispatches directly to POST /input/text-delta.
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const before = fake.calls.length;
+  const ok = await controller.input({
+    spaceId: 1,
+    targetId: "t1",
+    event: { kind: "textDelta", deleteCount: 2, insertText: "한글" },
+  });
+  assert.deepEqual(ok, { ok: true, reason: null });
+  assert.deepEqual(fake.calls.slice(before), [{
+    method: "POST",
+    path: "/input/text-delta",
+    body: { spaceId: 1, targetId: "t1", deleteCount: 2, insertText: "한글" },
+  }]);
+
+  // Bridge failures return sanitized reason without leaking typed text.
+  const baseRequest = fake.bridge.request;
+  const leaked = "SUPER_SECRET_DIRECT_TEXT";
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/input/text-delta") {
+      throw new Error("worker failed on " + leaked);
+    }
+    return baseRequest(method, path, body);
+  };
+  const failed = await controller.input({
+    spaceId: 1,
+    targetId: "t1",
+    event: { kind: "textDelta", deleteCount: 0, insertText: leaked },
+  });
+  assert.deepEqual(failed, { ok: false, reason: "text_delta_failed" });
+  assert.equal(JSON.stringify(failed).includes(leaked), false);
+});
+
+test("openStream honors host quality setting over default client preset", () => {
+  const lowFake = fakeBridge();
+  const lowController = controllerWith(lowFake.bridge, { quality: "low" });
+  const closeLow = lowController.openStream({ spaceId: 1, targetId: "t1", quality: "medium" }, () => {});
+  assert.equal(lowFake.streams[0].query.quality, 52);
+  assert.equal(lowFake.streams[0].query.settleMs, 360);
+  closeLow();
+
+  const highFake = fakeBridge();
+  const highController = controllerWith(highFake.bridge, { quality: "high", frameFormat: "webp" });
+  const closeHigh = highController.openStream({ spaceId: 1, targetId: "t1", quality: "low" }, () => {});
+  assert.equal(highFake.streams[0].query.format, "webp");
+  assert.equal(highFake.streams[0].query.quality, 82);
+  assert.equal(highFake.streams[0].query.settleMs, 180);
+  closeHigh();
 });

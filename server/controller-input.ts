@@ -39,6 +39,18 @@ export async function dispatchInput(
     case "insertText":
       await cdp("Input.insertText", { text: event.text });
       break;
+    case "textDelta":
+      try {
+        await bridge.request("POST", "/input/text-delta", {
+          ...target,
+          deleteCount: event.deleteCount,
+          insertText: event.insertText,
+        });
+      } catch {
+        // Never surface bridge error details that might contain typed text.
+        return { ok: false, reason: "text_delta_failed" };
+      }
+      break;
     case "keyPress": {
       const key = keyDefinition(event.key);
       await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...key });

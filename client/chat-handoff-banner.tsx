@@ -25,6 +25,7 @@ interface InspectedSpace {
 
 const HTTPS_SCHEME_RE = /^https:\/\//i;
 const RETAINED_SPACE_TIMEOUT_MS = 3000;
+let nextOpenToken = 0;
 
 export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFooterItemProps) {
   const { t } = useTranslation(messages);
@@ -108,7 +109,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   const activeInspection = inspected && inspected.spaceId === space.id ? inspected : null;
   const openLiveScreen = () => openScreen({
     screenId: "browser",
-    params: { spaceId: String(space.id), mode: "liveScreen" },
+    params: { spaceId: String(space.id), mode: "liveScreen", openToken: `${Date.now()}-${++nextOpenToken}` },
   });
 
   async function handleInlineSubmit(values: Array<{ id: string; value: string }>): Promise<QuickFillSubmitResult> {

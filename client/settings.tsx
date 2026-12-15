@@ -18,8 +18,8 @@ import { egoMobileSettings, EgoMobileSettingsSchema } from "../shared/settings";
 import { messages } from "./messages";
 
 const formatOptions = [
-  { label: "WebP", value: "webp" },
   { label: "JPEG", value: "jpeg" },
+  { label: "WebP", value: "webp" },
 ] as const;
 
 const qualityOptions = [

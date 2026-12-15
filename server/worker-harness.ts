@@ -49,10 +49,13 @@ interface FakeWorker {
   base: string;
   calls(): CdpCall[];
   count(method: string): number;
+  stderr(): string;
   emitFrame(data: string, metadata?: Record<string, unknown>): void;
   emitCdpEvent(method: string, params?: Record<string, unknown>): void;
   setPage(scenario: string): Promise<void>;
   setSpaces(spaces: FakeSpace[]): Promise<void>;
+  setFixedShot(data: string | null): Promise<void>;
+  readScrollCalls(): Promise<Array<{ tagName: string; type: string; opts: unknown }>>;
   readEgoState(): Promise<FakeEgoState>;
   failCdp(method: string | null): Promise<void>;
   failEgo(method: string | null, times?: number): Promise<void>;
@@ -85,6 +88,8 @@ function fakeEgoPreamble(configPath: string, workerPath: string, callsPath: stri
 import { appendFileSync } from "node:fs";
 const callsPath = ${JSON.stringify(callsPath)};
 let shot = 0;
+let fixedShot = null;
+let scrollCalls = [];
 let focused = null;
 let blocked = null;
 let failingCdpMethod = null;
@@ -539,6 +544,9 @@ function field(x) {
     { tagName: "BUTTON" },
   ][x];
   if (!element) return null;
+  element.scrollIntoView = (opts) => {
+    scrollCalls.push({ tagName: element.tagName, type: element.type || "", opts });
+  };
   Object.defineProperty(element, "value", { get() { throw Error("Forbidden field read"); } });
   return { shadowRoot: { activeElement: { shadowRoot: { activeElement: element } } } };
 }
@@ -620,7 +628,7 @@ globalThis.ego = {
         };
       } else if (msg.method === "Page.captureScreenshot") {
         // Deliberately NO metadata: this is the root-cause payload shape.
-        result = { data: "SHOT" + (++shot) };
+        result = { data: fixedShot !== null ? fixedShot : "SHOT" + (++shot) };
       } else if (msg.method === "Input.dispatchMouseEvent" && msg.params.type === "mouseReleased") {
         focused = field(msg.params.x);
         if (msg.params.x === 99) {
@@ -724,6 +732,11 @@ process.stdin.on("data", (chunk) => {
       fakeSpaces = Array.isArray(cmd.spaces) ? cmd.spaces.map((entry) => ({ ...entry })) : [];
       egoCalls = [];
       process.stdout.write("SPACES_ACK\\n");
+    } else if (cmd.cmd === "setFixedShot") {
+      fixedShot = cmd.data ?? null;
+      process.stdout.write("FIXED_SHOT_ACK\\n");
+    } else if (cmd.cmd === "readScrollCalls") {
+      process.stdout.write("SCROLL_CALLS:" + JSON.stringify(scrollCalls) + "\\n");
     } else if (cmd.cmd === "readEgoState") {
       process.stdout.write("EGO_STATE:" + JSON.stringify({ spaces: fakeSpaces, egoCalls }) + "\\n");
     } else if (cmd.cmd === "failCdp") {
@@ -795,6 +808,9 @@ export async function spawnFakeWorker(): Promise<FakeWorker> {
     count(method: string) {
       return calls().filter((call) => call.method === method).length;
     },
+    stderr() {
+      return stderr;
+    },
     emitFrame(data: string, metadata?: Record<string, unknown>) {
       child.stdin!.write(JSON.stringify({ cmd: "frame", data, metadata }) + "\n");
     },
@@ -811,6 +827,23 @@ export async function spawnFakeWorker(): Promise<FakeWorker> {
       const before = stdout.length;
       child.stdin!.write(JSON.stringify({ cmd: "setSpaces", spaces }) + "\n");
       await waitFor(() => stdout.slice(before).includes("SPACES_ACK\n"), 5000, "spaces ack");
+    },
+    async setFixedShot(data: string | null) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "setFixedShot", data }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("FIXED_SHOT_ACK\n"), 5000, "fixed shot ack");
+    },
+    async readScrollCalls() {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "readScrollCalls" }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("SCROLL_CALLS:"), 5000, "read scroll calls");
+      const chunk = stdout.slice(before);
+      const line = chunk.split("\n").find((entry) => entry.startsWith("SCROLL_CALLS:")) ?? "SCROLL_CALLS:[]";
+      return z.array(z.object({
+        tagName: z.string(),
+        type: z.string(),
+        opts: z.unknown(),
+      })).parse(JSON.parse(line.slice("SCROLL_CALLS:".length)));
     },
     async readEgoState(): Promise<FakeEgoState> {
       const before = stdout.length;

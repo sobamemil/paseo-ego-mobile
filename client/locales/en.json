@@ -68,7 +68,7 @@
   "copyFailed": "Could not copy URL",
   "hideText": "Hide text",
   "showText": "Show text",
-  "closeKeyboard": "Close",
+  "closeKeyboard": "Done",
   "spaceCount_one": "{{count}} space",
   "spaceCount_other": "{{count}} spaces",
   "inputFailed": "Could not send input",

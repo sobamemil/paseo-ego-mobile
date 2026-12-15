@@ -3,7 +3,7 @@ import { Keyboard, Pressable, Text, View } from "react-native";
 import { useRpc, useSubscription, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  egoEmulationRpc, egoFormSubmitRpc, egoInputRpc, egoNavigateRpc, egoSpaceCloseRpc,
+  egoEmulationRpc, egoFormInspectRpc, egoFormSubmitRpc, egoInputRpc, egoNavigateRpc, egoSpaceCloseRpc,
   egoSpaceControlRpc, egoSpaceCreateRpc, egoStatusRpc, egoStreamSubscription,
   egoSummarySubscription, egoTabActionRpc, egoTabsListRpc,
   type EgoFocusedInput, type EgoInputEvent, type EgoStreamEvent, type EgoSummaryEvent, type EgoTab,
@@ -28,10 +28,10 @@ type PageState = Extract<EgoStreamEvent, { type: "state" }>;
 type Screen = Pick<PluginScreenProps, "theme" | "layout">;
 
 const INPUT_BAR_HEIGHT_PIXELS = 52;
-const COMPACT_STREAM_MAX_WIDTH = 960;
-const COMPACT_STREAM_MAX_HEIGHT = 1800;
-const DESKTOP_STREAM_MAX_WIDTH = 1440;
-const DESKTOP_STREAM_MAX_HEIGHT = 1200;
+const COMPACT_STREAM_MAX_WIDTH = 640;
+const COMPACT_STREAM_MAX_HEIGHT = 1100;
+const DESKTOP_STREAM_MAX_WIDTH = 1280;
+const DESKTOP_STREAM_MAX_HEIGHT = 900;
 
 function useAction(initialBusy: boolean) {
   const [busy, setBusy] = useState(initialBusy);
@@ -71,14 +71,25 @@ export function BrowserScreen({ theme, layout, params }: PluginScreenProps) {
     return () => { lifecycle.cancelled = true; };
   }, [status]);
 
+  const lastParamsKeyRef = useRef<string | null>(null);
+  const paramSpaceId = params?.spaceId;
+  const paramMode = params?.mode;
+  const paramOpenToken = params?.openToken;
+
   useEffect(() => {
-    const id = Number(params?.spaceId);
-    if (params?.spaceId && Number.isSafeInteger(id) && id >= 0) {
-      setSpaceId(id);
-      setInitialMode(parseHybridModeParam(params?.mode));
-      setModeRequestSeq((value) => value + 1);
+    const id = Number(paramSpaceId);
+    if (!paramSpaceId || !Number.isSafeInteger(id) || id < 0) {
+      return;
     }
-  }, [params]);
+    const key = `${id}:${paramMode ?? ""}:${paramOpenToken ?? ""}`;
+    if (lastParamsKeyRef.current === key) {
+      return;
+    }
+    lastParamsKeyRef.current = key;
+    setSpaceId(id);
+    setInitialMode(parseHybridModeParam(paramMode));
+    setModeRequestSeq((value) => value + 1);
+  }, [paramSpaceId, paramMode, paramOpenToken]);
 
   if (available === null) { return <Loading />; }
   if (!available) {
@@ -131,6 +142,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   const navigate = useRpc(egoNavigateRpc);
   const sendInput = useRpc(egoInputRpc);
   const emulate = useRpc(egoEmulationRpc);
+  const inspectForm = useRpc(egoFormInspectRpc);
   const submitForm = useRpc(egoFormSubmitRpc);
   const keyboard = useKeyboardInset();
 
@@ -141,11 +153,14 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   const [showTabs, setShowTabs] = useState(false);
   const [page, setPage] = useState<PageState | null>(null);
   const [focus, setFocus] = useState<EgoFocusedInput | null>(null);
+  const [focusResetSeq, setFocusResetSeq] = useState(0);
   const [zoomReset, setZoomReset] = useState(0);
   const [hybridState, setHybridState] = useState<HybridModeState>(() => createInitialHybridState(initialMode));
   const [updatedNoticeSignature, setUpdatedNoticeSignature] = useState<string | null>(null);
 
   const latestTap = useRef(0);
+  const initialModeRef = useRef(initialMode);
+  initialModeRef.current = initialMode;
   const activeTargetRef = useRef<string | null>(null);
   activeTargetRef.current = targetId;
   const lastPageRef = useRef<{ url: string; formSignature: string | null }>({ url: "", formSignature: null });
@@ -153,6 +168,10 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   hybridStateRef.current = hybridState;
   const pageRef = useRef(page);
   pageRef.current = page;
+
+  const currentForm = page?.form ?? null;
+  const showModeToggle = isQuickFillAvailable(currentForm);
+  const activeMode = resolveHybridMode(hybridState, currentForm);
 
   useEffect(() => {
     if (!initialMode) { return; }
@@ -165,8 +184,21 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   }, [initialMode, initialModeSeq]);
 
   const viewportEmulation = useViewportEmulation({
-    spaceId, targetId, controlled, compact: layout.compact, keyboardVisible: keyboard.visible, emulate,
+    spaceId,
+    targetId,
+    controlled: controlled && activeMode === "liveScreen",
+    compact: layout.compact,
+    keyboardVisible: keyboard.visible,
+    emulate,
   });
+
+  const previousModeRef = useRef<HybridViewMode>(activeMode);
+  useEffect(() => {
+    if (previousModeRef.current === "liveScreen" && activeMode !== "liveScreen") {
+      viewportEmulation.resetTargetEmulation();
+    }
+    previousModeRef.current = activeMode;
+  }, [activeMode, viewportEmulation.resetTargetEmulation]);
 
   useEffect(() => {
     const lifecycle = { cancelled: false };
@@ -177,10 +209,35 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
       const result = await listTabs({ spaceId });
       if (lifecycle.cancelled) { return; }
       setTabs(result.tabs);
-      setTarget(result.activeTargetId ?? result.tabs[0]?.targetId ?? null);
+      const nextTarget = result.activeTargetId ?? result.tabs[0]?.targetId ?? null;
+      if (nextTarget && initialModeRef.current !== "liveScreen") {
+        const inspected = await inspectForm({ spaceId, targetId: nextTarget }).catch(() => null);
+        if (lifecycle.cancelled) { return; }
+        if (inspected && isQuickFillAvailable(inspected.form)) {
+          const activeTab = result.tabs.find((tab) => tab.targetId === nextTarget);
+          const seededPage: PageState = {
+            type: "state",
+            url: inspected.url || activeTab?.url || "",
+            title: inspected.title || activeTab?.title || "",
+            canGoBack: false,
+            canGoForward: false,
+            tabs: result.tabs,
+            activeTargetId: nextTarget,
+            dialog: null,
+            emulation: null,
+            controlled: true,
+            ownership: "user",
+            form: inspected.form,
+          };
+          lastPageRef.current = { url: seededPage.url, formSignature: inspected.form.signature };
+          setPage(seededPage);
+          setHybridState((previous) => reconcileHybridForm(previous, inspected.form).state);
+        }
+      }
+      setTarget(nextTarget);
     });
     return () => { lifecycle.cancelled = true; latestTap.current += 1; };
-  }, [control, listTabs, run, spaceId]);
+  }, [control, inspectForm, listTabs, run, spaceId]);
 
   function tabAction(action: "create" | "activate" | "close", tab?: EgoTab) {
     if (!controlled || busy) { return; }
@@ -195,6 +252,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
         viewportEmulation.resetTargetEmulation();
         lastPageRef.current = { url: "", formSignature: null };
         setFocus(null);
+        setFocusResetSeq((value) => value + 1);
         setPage(null);
         setHybridState(INITIAL_HYBRID_STATE);
         setUpdatedNoticeSignature(null);
@@ -205,8 +263,9 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
 
   async function handleInput(event: EgoInputEvent) {
     if (!controlled || !targetId) { return false; }
-    const tracksFocus = event.kind === "tap" || event.kind === "doubleTap"
-      || (event.kind === "keyPress" && event.key === "Tab");
+    const isTap = event.kind === "tap" || event.kind === "doubleTap";
+    const tracksFocus = isTap || (event.kind === "keyPress" && event.key === "Tab");
+    if (isTap) { setFocusResetSeq((value) => value + 1); }
     const request = tracksFocus ? ++latestTap.current : null;
     try {
       const result = await sendInput({ spaceId, targetId, event });
@@ -223,6 +282,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     if (!targetId) { return; }
     latestTap.current += 1;
     setFocus(null);
+    setFocusResetSeq((value) => value + 1);
     void run(async () => {
       const result = await navigate({ spaceId, targetId, action, url });
       if (!result.ok) { toast.error(result.reason || t("streamError")); }
@@ -235,6 +295,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
       lastPageRef.current = { url: state.url, formSignature: nextSignature };
       latestTap.current += 1;
       setFocus(null);
+      setFocusResetSeq((value) => value + 1);
     }
     setPage(state);
     if (state.tabs.length > 0) { setTabs(state.tabs); }
@@ -242,14 +303,11 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     setUpdatedNoticeSignature((previous) => (previous && previous === nextSignature ? previous : null));
   }, []);
 
-  const currentForm = page?.form ?? null;
-  const showModeToggle = isQuickFillAvailable(currentForm);
-  const activeMode = resolveHybridMode(hybridState, currentForm);
-
   function handleModeChange(nextMode: HybridViewMode) {
     Keyboard.dismiss();
     latestTap.current += 1;
     setFocus(null);
+    setFocusResetSeq((value) => value + 1);
     setHybridState(selectHybridMode(currentForm, nextMode));
   }
 
@@ -292,28 +350,27 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
         })} />
 
       <View style={{ flex: 1, position: "relative" }}>
-        {targetId ? (
-          <View pointerEvents={activeMode === "liveScreen" ? "auto" : "none"}
-            accessibilityElementsHidden={activeMode !== "liveScreen"}
-            importantForAccessibility={activeMode === "liveScreen" ? "auto" : "no-hide-descendants"}
-            style={{ flex: 1, marginBottom: INPUT_BAR_HEIGHT_PIXELS }}>
-            <StreamViewport key={targetId} spaceId={spaceId} targetId={targetId} layout={layout}
-              theme={theme} controlled={controlled} resetKey={String(zoomReset)}
-              onInput={handleInput} onPage={handlePage} onSizeChange={viewportEmulation.onViewportSize} />
-          </View>
-        ) : busy ? (
-          <View style={{ flex: 1, marginBottom: INPUT_BAR_HEIGHT_PIXELS }}><Loading /></View>
-        ) : (
-          <View style={{ flex: 1, marginBottom: INPUT_BAR_HEIGHT_PIXELS, alignItems: "center", justifyContent: "center" }}>
-            {controlled && (
-              <Pressable onPress={newTab} accessibilityRole="button" style={{
-                minHeight: 44, justifyContent: "center", paddingHorizontal: 18,
-                backgroundColor: theme.colors.accent, borderRadius: 22,
-              }}>
-                <Text style={{ color: theme.colors.accentForeground }}>{t("newTab")}</Text>
-              </Pressable>
-            )}
-          </View>
+        {activeMode === "liveScreen" && (
+          targetId ? (
+            <View style={{ flex: 1, marginBottom: INPUT_BAR_HEIGHT_PIXELS }}>
+              <StreamViewport key={targetId} spaceId={spaceId} targetId={targetId} layout={layout}
+                theme={theme} controlled={controlled} resetKey={String(zoomReset)}
+                onInput={handleInput} onPage={handlePage} onSizeChange={viewportEmulation.onViewportSize} />
+            </View>
+          ) : busy ? (
+            <View style={{ flex: 1, marginBottom: INPUT_BAR_HEIGHT_PIXELS }}><Loading /></View>
+          ) : (
+            <View style={{ flex: 1, marginBottom: INPUT_BAR_HEIGHT_PIXELS, alignItems: "center", justifyContent: "center" }}>
+              {controlled && (
+                <Pressable onPress={newTab} accessibilityRole="button" style={{
+                  minHeight: 44, justifyContent: "center", paddingHorizontal: 18,
+                  backgroundColor: theme.colors.accent, borderRadius: 22,
+                }}>
+                  <Text style={{ color: theme.colors.accentForeground }}>{t("newTab")}</Text>
+                </Pressable>
+              )}
+            </View>
+          )
         )}
 
         {activeMode === "liveScreen" && (
@@ -321,8 +378,8 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
             <InputBar key={targetId + ":" + controlled} theme={theme} compact={layout.compact}
               disabled={busy || !controlled || !targetId} canGoBack={Boolean(page?.canGoBack)}
               canGoForward={Boolean(page?.canGoForward)} currentUrl={page?.url ?? ""}
-              emulation={page?.emulation ?? null} focusedInput={focus} onInput={handleInput}
-              onNavigate={go} onGo={(url) => go("goto", url)} onNewTab={newTab}
+              emulation={page?.emulation ?? null} focusedInput={focus} focusResetSeq={focusResetSeq}
+              onInput={handleInput} onNavigate={go} onGo={(url) => go("goto", url)} onNewTab={newTab}
               onToggleEmulation={(preset) => void run(() => viewportEmulation.toggleEmulation(preset))}
               onResetZoom={() => setZoomReset((value) => value + 1)}
               onCancelPendingFocus={() => { latestTap.current += 1; }} />

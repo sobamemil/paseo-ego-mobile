@@ -45,7 +45,10 @@ test("editable taps open and mask, empty automatic drawers close, manual drawers
   assert.equal(applyFocus(open, email).masked, false);
   assert.equal(keyboardTypes[email.inputType], "email-address");
   assert.deepEqual(applyFocus(open, outside), initialDrawer);
-  assert.equal(applyFocus({ ...open, mode: "manual" }, outside).mode, "manual");
+  const manualOutside = applyFocus({ ...open, mode: "manual" }, outside);
+  assert.equal(manualOutside.mode, "manual");
+  assert.equal(manualOutside.field, null);
+  assert.equal(manualOutside.masked, false, "clears masked when leaving password field with empty text");
   const draft = { ...open, text: "draft" };
   assert.deepEqual(applyFocus(draft, outside), draft);
   assert.equal(applyFocus(draft, email).masked, true);

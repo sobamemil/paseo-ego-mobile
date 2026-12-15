@@ -30,7 +30,7 @@ export const initialDrawer: DrawerState = { mode: "closed", text: "", masked: fa
 export function applyFocus(state: DrawerState, field: EgoFocusedInput): DrawerState {
   if (!field.editable) {
     if (state.text) return state;
-    return state.mode === "auto" ? initialDrawer : { ...state, field: null };
+    return state.mode === "auto" ? initialDrawer : { ...state, field: null, masked: false };
   }
   // Never expose a pending password when a different field takes focus.
   const masked = field.inputType === "password" || (state.masked && !!state.text);
