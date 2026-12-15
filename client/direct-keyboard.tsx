@@ -13,7 +13,7 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { EgoInputEvent } from "../shared/contracts";
 import { keyboardTypes, shouldSuppressUtilityBlur, type DrawerState } from "../shared/browser";
-import { createDirectInputQueue, SENTINEL, type DirectInputQueue } from "../shared/direct-input";
+import { createDirectInputQueue, MAX_INSERT_LENGTH, SENTINEL, type DirectInputQueue } from "../shared/direct-input";
 import { messages } from "./messages";
 import { isWeb, scheduleWebRefocus } from "./web";
 
@@ -57,6 +57,7 @@ export function DirectKeyboard({
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const inputRef = useRef<TextInput>(null);
+  const pasteInputRef = useRef<TextInput>(null);
   const onInputRef = useRef(onInput);
   onInputRef.current = onInput;
 
@@ -79,10 +80,32 @@ export function DirectKeyboard({
   const initialText = desiredUseSentinel ? SENTINEL : "";
   const [buffer, setBuffer] = useState<BufferState>(() => ({ text: initialText, rev: 0 }));
   const bufferTextRef = useRef(initialText);
+  const [pasteMode, setPasteMode] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+  const [pasteRevealed, setPasteRevealed] = useState(false);
+  const [pasteSending, setPasteSending] = useState(false);
+  const pasteModeRef = useRef(false);
+  const pasteTextRef = useRef("");
+  const pasteSendingRef = useRef(false);
+  const pasteSendGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const previousField = useRef(field);
   const previousResetSeq = useRef(resetSeq);
   const suppressBlurRef = useRef(false);
   const refocusCleanupRef = useRef<(() => void) | null>(null);
+
+  function updatePasteText(nextText: string) {
+    pasteTextRef.current = nextText;
+    setPasteText(nextText);
+  }
+
+  function clearPasteState() {
+    pasteTextRef.current = "";
+    pasteModeRef.current = false;
+    setPasteText("");
+    setPasteRevealed(false);
+    setPasteMode(false);
+  }
 
   function setLocalBuffer(nextText: string, bumpRev = false) {
     bufferTextRef.current = nextText;
@@ -102,6 +125,10 @@ export function DirectKeyboard({
   useLayoutEffect(() => {
     if (previousResetSeq.current !== resetSeq) {
       previousResetSeq.current = resetSeq;
+      pasteSendGenRef.current += 1;
+      pasteSendingRef.current = false;
+      setPasteSending(false);
+      clearPasteState();
       resetBuffer(desiredUseSentinel);
     }
   }, [resetSeq, desiredUseSentinel]);
@@ -111,7 +138,7 @@ export function DirectKeyboard({
   useLayoutEffect(() => {
     const fieldChanged = previousField.current !== field;
     previousField.current = field;
-    if (fieldChanged && field?.editable && !disabled && !inputRef.current?.isFocused?.()) {
+    if (fieldChanged && field?.editable && !disabled && !pasteModeRef.current && !inputRef.current?.isFocused?.()) {
       inputRef.current?.focus();
     }
   }, [field, disabled]);
@@ -128,9 +155,24 @@ export function DirectKeyboard({
     }
   }, [desiredUseSentinel]);
 
-  useEffect(() => () => {
-    refocusCleanupRef.current?.();
-    queueRef.current?.reset();
+  // Atomically hand focus to the paste TextInput while the hidden proxy stays mounted.
+  useLayoutEffect(() => {
+    if (pasteMode && !disabled) {
+      pasteInputRef.current?.focus();
+    }
+  }, [pasteMode, disabled]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pasteSendGenRef.current += 1;
+      pasteSendingRef.current = false;
+      pasteTextRef.current = "";
+      pasteModeRef.current = false;
+      refocusCleanupRef.current?.();
+      queueRef.current?.reset();
+    };
   }, []);
 
   function handleChangeText(rawValue: string) {
@@ -179,22 +221,83 @@ export function DirectKeyboard({
       refocusCleanupRef.current?.();
       refocusCleanupRef.current = scheduleWebRefocus(() => {
         suppressBlurRef.current = false;
-        if (!disabled) {
+        if (!disabled && !pasteModeRef.current) {
           inputRef.current?.focus();
         }
       });
     }
   }
 
+  function handleEnterPasteMode() {
+    if (disabled || pasteSendingRef.current) return;
+    refocusCleanupRef.current?.();
+    suppressBlurRef.current = false;
+    pasteTextRef.current = "";
+    setPasteText("");
+    setPasteRevealed(false);
+    pasteModeRef.current = true;
+    setPasteMode(true);
+  }
+
+  function handlePasteCancel() {
+    clearPasteState();
+    if (!disabled) {
+      inputRef.current?.focus();
+    }
+    const queue = queueRef.current!;
+    const nextUseSentinel = desiredUseSentinel;
+    setLocalBuffer(nextUseSentinel ? SENTINEL : "", true);
+    void queue.enqueueKey(
+      () => Promise.resolve(true),
+      { cancelOnDeltaFailure: false, nextUseSentinel },
+    );
+  }
+
+  async function handlePasteSend() {
+    const text = pasteTextRef.current;
+    if (disabled || pasteSendingRef.current || text.length === 0) {
+      return;
+    }
+    const sendGen = ++pasteSendGenRef.current;
+    pasteSendingRef.current = true;
+    setPasteSending(true);
+    clearPasteState();
+    inputRef.current?.focus();
+    const queue = queueRef.current!;
+    const nextUseSentinel = desiredUseSentinel;
+    setLocalBuffer(nextUseSentinel ? SENTINEL : "", true);
+    try {
+      await queue.enqueueKey(
+        () => onInputRef.current({ kind: "textDelta", deleteCount: 0, insertText: text }),
+        { cancelOnDeltaFailure: false, nextUseSentinel },
+      );
+    } finally {
+      if (pasteSendGenRef.current === sendGen) {
+        pasteSendingRef.current = false;
+        if (mountedRef.current) {
+          setPasteSending(false);
+        }
+      }
+    }
+  }
+
   function handleClose() {
+    pasteSendGenRef.current += 1;
+    pasteSendingRef.current = false;
+    setPasteSending(false);
+    clearPasteState();
     resetBuffer(false);
+    refocusCleanupRef.current?.();
+    pasteInputRef.current?.blur();
     inputRef.current?.blur();
     onClose();
   }
 
+  const canSend = !disabled && !pasteSending && pasteText.length > 0;
+
   return (
     <View style={{
-      height: 36,
+      height: pasteMode ? 44 : 36,
       paddingHorizontal: 8,
       backgroundColor: c.surface1,
       borderTopWidth: 1,
@@ -209,14 +312,14 @@ export function DirectKeyboard({
       >
         <TextInput
           ref={inputRef}
-          autoFocus
+          autoFocus={!pasteMode}
           value={buffer.text}
           editable={!disabled}
           onChangeText={handleChangeText}
           onKeyPress={handleKeyPress}
           onSubmitEditing={handleSubmit}
           onBlur={() => {
-            if (shouldSuppressUtilityBlur(isWeb, suppressBlurRef.current)) {
+            if (pasteModeRef.current || shouldSuppressUtilityBlur(isWeb, suppressBlurRef.current)) {
               return;
             }
             resetBuffer(desiredUseSentinel);
@@ -224,6 +327,8 @@ export function DirectKeyboard({
           autoCapitalize="none"
           autoCorrect={false}
           autoComplete="off"
+          textContentType="none"
+          importantForAutofill="no"
           spellCheck={false}
           secureTextEntry={masked}
           keyboardType={masked ? "default" : keyboardTypes[field?.inputType ?? "text"]}
@@ -235,63 +340,202 @@ export function DirectKeyboard({
         />
       </View>
 
-      {UTILITY_KEYS.map(([key, label, short]) => (
-        <Pressable
-          key={key}
-          accessibilityRole="button"
-          accessibilityLabel={t(label)}
-          disabled={disabled}
-          hitSlop={KEY_HIT_SLOP}
-          onPressIn={() => {
-            if (isWeb) {
-              suppressBlurRef.current = true;
-            }
-          }}
-          onPressOut={() => {
-            if (!isWeb) {
-              return;
-            }
-            refocusCleanupRef.current?.();
-            refocusCleanupRef.current = scheduleWebRefocus(() => {
-              suppressBlurRef.current = false;
-            });
-          }}
-          onPress={() => handleUtilityKey(key)}
-          style={({ pressed }) => ({
-            height: 26,
-            minWidth: 36,
-            paddingHorizontal: 9,
-            borderRadius: 7,
+      {pasteMode ? (
+        <>
+          <View style={{
+            flex: 1,
+            height: 34,
+            flexDirection: "row",
             alignItems: "center",
-            justifyContent: "center",
+            borderRadius: 8,
             backgroundColor: c.surface2,
             borderWidth: 1,
-            borderColor: c.border,
-            opacity: disabled ? 0.35 : pressed ? 0.6 : 1,
-          })}
-        >
-          <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>{short}</Text>
-        </Pressable>
-      ))}
+            borderColor: c.accent,
+            paddingLeft: 10,
+            paddingRight: masked ? 2 : 10,
+          }}>
+            <TextInput
+              ref={pasteInputRef}
+              autoFocus
+              placeholder={t("pastePlaceholder")}
+              placeholderTextColor={c.foregroundMuted}
+              accessibilityLabel={t("pastePlaceholder")}
+              value={pasteText}
+              editable={!disabled && !pasteSending}
+              onChangeText={updatePasteText}
+              maxLength={MAX_INSERT_LENGTH}
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              secureTextEntry={masked && !pasteRevealed}
+              textContentType={masked ? "password" : "none"}
+              autoComplete={masked ? "current-password" : "off"}
+              returnKeyType="send"
+              blurOnSubmit={false}
+              submitBehavior="submit"
+              onSubmitEditing={() => void handlePasteSend()}
+              style={{
+                flex: 1,
+                height: 32,
+                paddingVertical: 0,
+                color: c.foreground,
+                fontSize: 15,
+              }}
+            />
+            {masked && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t(pasteRevealed ? "hideText" : "showText")}
+                disabled={disabled || pasteSending}
+                hitSlop={KEY_HIT_SLOP}
+                onPress={() => setPasteRevealed((prev) => !prev)}
+                style={({ pressed }) => ({
+                  width: 30,
+                  height: 30,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: disabled || pasteSending ? 0.35 : pressed ? 0.6 : 1,
+                })}
+              >
+                <Icon name={pasteRevealed ? "EyeOff" : "Eye"} size={15} color={c.foregroundMuted} />
+              </Pressable>
+            )}
+          </View>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("closeKeyboard")}
-        hitSlop={CLOSE_HIT_SLOP}
-        onPress={handleClose}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          marginLeft: "auto",
-          height: 28,
-          paddingHorizontal: 6,
-          alignItems: "center",
-          gap: 3,
-          opacity: pressed ? 0.6 : 1,
-        })}
-      >
-        <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "500" }}>{t("closeKeyboard")}</Text>
-        <Icon name="ChevronDown" size={16} color={c.foregroundMuted} />
-      </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("send")}
+            disabled={!canSend}
+            hitSlop={KEY_HIT_SLOP}
+            onPress={() => void handlePasteSend()}
+            style={({ pressed }) => ({
+              height: 34,
+              minWidth: 50,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: c.accent,
+              opacity: !canSend ? 0.4 : pressed ? 0.75 : 1,
+            })}
+          >
+            <Text style={{ color: c.accentForeground, fontSize: 13, fontWeight: "600" }}>{t("send")}</Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("cancel")}
+            hitSlop={CLOSE_HIT_SLOP}
+            onPress={handlePasteCancel}
+            style={({ pressed }) => ({
+              width: 30,
+              height: 34,
+              borderRadius: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <Icon name="X" size={16} color={c.foregroundMuted} />
+          </Pressable>
+        </>
+      ) : (
+        <>
+          {UTILITY_KEYS.map(([key, label, short]) => (
+            <Pressable
+              key={key}
+              accessibilityRole="button"
+              accessibilityLabel={t(label)}
+              disabled={disabled}
+              hitSlop={KEY_HIT_SLOP}
+              onPressIn={() => {
+                if (isWeb) {
+                  suppressBlurRef.current = true;
+                }
+              }}
+              onPressOut={() => {
+                if (!isWeb) {
+                  return;
+                }
+                refocusCleanupRef.current?.();
+                refocusCleanupRef.current = scheduleWebRefocus(() => {
+                  suppressBlurRef.current = false;
+                });
+              }}
+              onPress={() => handleUtilityKey(key)}
+              style={({ pressed }) => ({
+                height: 26,
+                minWidth: 36,
+                paddingHorizontal: 9,
+                borderRadius: 7,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: c.surface2,
+                borderWidth: 1,
+                borderColor: c.border,
+                opacity: disabled ? 0.35 : pressed ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>{short}</Text>
+            </Pressable>
+          ))}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("paste")}
+            disabled={disabled || pasteSending}
+            hitSlop={KEY_HIT_SLOP}
+            onPressIn={() => {
+              if (isWeb) {
+                suppressBlurRef.current = true;
+              }
+            }}
+            onPressOut={() => {
+              if (!isWeb) {
+                return;
+              }
+              refocusCleanupRef.current?.();
+              refocusCleanupRef.current = scheduleWebRefocus(() => {
+                suppressBlurRef.current = false;
+              });
+            }}
+            onPress={handleEnterPasteMode}
+            style={({ pressed }) => ({
+              height: 26,
+              minWidth: 36,
+              paddingHorizontal: 9,
+              borderRadius: 7,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: c.surface2,
+              borderWidth: 1,
+              borderColor: c.border,
+              opacity: disabled || pasteSending ? 0.35 : pressed ? 0.6 : 1,
+            })}
+          >
+            <Icon name="ClipboardPaste" size={14} color={c.foreground} />
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("closeKeyboard")}
+            hitSlop={CLOSE_HIT_SLOP}
+            onPress={handleClose}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              marginLeft: "auto",
+              height: 28,
+              paddingHorizontal: 6,
+              alignItems: "center",
+              gap: 3,
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "500" }}>{t("closeKeyboard")}</Text>
+            <Icon name="ChevronDown" size={16} color={c.foregroundMuted} />
+          </Pressable>
+        </>
+      )}
     </View>
   );
 }

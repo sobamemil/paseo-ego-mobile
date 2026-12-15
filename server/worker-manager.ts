@@ -158,14 +158,21 @@ export function buildWorkerEnv(
 
 /**
  * Build the stdin ESM bootstrap that imports worker.mjs via pathToFileURL.
- * Uses env variables when forwarded, and falls back to stdin-delivered paths
- * because ego-browser nodejs IPC runs inside the host app without caller env.
+ * Passes configPath and a per-launch nonce via the module URL query string so
+ * each invocation is isolated even inside ego Helper (Node)'s shared process.env
+ * and ESM module cache.
  */
-export function buildBootstrapLoader(workerPath: string, configPath: string): string {
+export function buildBootstrapLoader(
+  workerPath: string,
+  configPath: string,
+  launchId: string = randomUUID(),
+): string {
   return [
     'import { pathToFileURL } from "node:url";',
-    `process.env.EGO_MOBILE_CONFIG ||= ${JSON.stringify(configPath)};`,
-    `await import(pathToFileURL(process.env.EGO_MOBILE_WORKER_ENTRY || ${JSON.stringify(workerPath)}).href);`,
+    `const workerUrl = pathToFileURL(${JSON.stringify(workerPath)});`,
+    `workerUrl.searchParams.set("config", ${JSON.stringify(configPath)});`,
+    `workerUrl.searchParams.set("launch", ${JSON.stringify(launchId)});`,
+    "await import(workerUrl.href);",
     "",
   ].join("\n");
 }

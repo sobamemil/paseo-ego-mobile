@@ -6,13 +6,13 @@ import {
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { hostnameFrom, resolveShowUnassignedBanner, selectBannerSpace } from "../shared/browser";
 import {
-  egoFormInspectRpc, egoFormSubmitRpc, egoSummarySubscription,
+  egoFormInspectRpc, egoFormRefreshCaptchaRpc, egoFormSubmitRpc, egoSummarySubscription,
   type EgoFormSnapshot, type EgoSummaryEvent,
 } from "../shared/contracts";
 import { isQuickFillAvailable, resolveInlineFormSubmit } from "../shared/hybrid";
 import { egoMobileSettings } from "../shared/settings";
 import { messages } from "./messages";
-import { QuickFillCard, type QuickFillSubmitResult } from "./quick-fill-card";
+import { QuickFillCard, type QuickFillRefreshResult, type QuickFillSubmitResult } from "./quick-fill-card";
 
 type BannerSpace = NonNullable<ReturnType<typeof selectBannerSpace>>;
 
@@ -32,6 +32,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   const { t } = useTranslation(messages);
   const toast = useToast();
   const inspectForm = useRpc(egoFormInspectRpc);
+  const refreshCaptcha = useRpc(egoFormRefreshCaptchaRpc);
   const submitForm = useRpc(egoFormSubmitRpc);
 
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
@@ -39,9 +40,12 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   const [retainedSpace, setRetainedSpace] = useState<BannerSpace | null>(null);
   const [completedSpaceId, setCompletedSpaceId] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [refreshingCaptcha, setRefreshingCaptcha] = useState(false);
   const [updatedNoticeSignature, setUpdatedNoticeSignature] = useState<string | null>(null);
 
   const unmountedRef = useRef(false);
+  const submitSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
   const activeAgentRef = useRef(agentId);
   activeAgentRef.current = agentId;
   useEffect(() => {
@@ -50,6 +54,10 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   }, []);
 
   useEffect(() => {
+    submitSeqRef.current += 1;
+    refreshSeqRef.current += 1;
+    setSubmitting(false);
+    setRefreshingCaptcha(false);
     setInspected(null);
     setRetainedSpace(null);
     setCompletedSpaceId(null);
@@ -76,7 +84,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   }, [completedSpaceId, liveSpace?.id]);
 
   useEffect(() => {
-    if (!retainedSpace || submitting) { return; }
+    if (!retainedSpace || submitting || refreshingCaptcha) { return; }
     if (visibleLiveSpace?.id === retainedSpace.id) {
       setRetainedSpace(null);
       return;
@@ -85,7 +93,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
       setRetainedSpace(null);
     }, RETAINED_SPACE_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [retainedSpace, submitting, visibleLiveSpace?.id]);
+  }, [refreshingCaptcha, retainedSpace, submitting, visibleLiveSpace?.id]);
 
   useEffect(() => {
     if (spaceId === null) {
@@ -128,6 +136,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     const targetAgentId = agentId;
     const targetId = activeInspection.targetId;
     const currentForm = activeInspection.form;
+    const submitSeq = ++submitSeqRef.current;
     setSubmitting(true);
     setRetainedSpace(targetSpace);
     try {
@@ -170,8 +179,54 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     } catch {
       return { ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed" };
     } finally {
-      if (!unmountedRef.current) {
+      if (!unmountedRef.current && submitSeq === submitSeqRef.current) {
         setSubmitting(false);
+      }
+    }
+  }
+
+  async function handleInlineRefreshCaptcha(): Promise<QuickFillRefreshResult> {
+    if (!space || !activeInspection || !activeInspection.form || !activeInspection.targetId) {
+      return { ok: false, form: null, reason: "refresh_captcha_failed" };
+    }
+    const targetSpace = space;
+    const targetAgentId = agentId;
+    const targetId = activeInspection.targetId;
+    const currentForm = activeInspection.form;
+    const refreshSeq = ++refreshSeqRef.current;
+    setRefreshingCaptcha(true);
+    setRetainedSpace(targetSpace);
+    try {
+      const result = await refreshCaptcha({
+        spaceId: targetSpace.id,
+        targetId,
+        signature: currentForm.signature,
+        mode: "inline",
+      });
+      const isSameAgent = !unmountedRef.current && activeAgentRef.current === targetAgentId;
+      if (isSameAgent && (result.ok || result.reason === "form_changed")) {
+        setInspected((previous) => (
+          previous && previous.spaceId === targetSpace.id
+            ? {
+                ...previous,
+                form: result.form,
+                url: result.url || previous.url,
+              }
+            : previous
+        ));
+        if (result.reason === "form_changed") {
+          setUpdatedNoticeSignature(isQuickFillAvailable(result.form) ? result.form.signature : null);
+          if (!isQuickFillAvailable(result.form)) {
+            toast.show(t("formUpdated"), { variant: "info" });
+          }
+        }
+      }
+      return result;
+    } catch {
+      return { ok: false, form: null, reason: "refresh_captcha_failed" };
+    } finally {
+      if (!unmountedRef.current && refreshSeq === refreshSeqRef.current) {
+        setRefreshingCaptcha(false);
       }
     }
   }
@@ -190,6 +245,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
           initialNotice={updatedNoticeSignature === activeInspection.form.signature ? t("formUpdated") : null}
           onClearNotice={() => setUpdatedNoticeSignature(null)}
           onSubmit={handleInlineSubmit}
+          onRefreshCaptcha={handleInlineRefreshCaptcha}
           onSwitchToLiveScreen={openLiveScreen}
         />
       </View>

@@ -118,6 +118,7 @@ let pageState = {
   body: { tagName: "BODY", children: [] },
   activeElement: null,
   lastSubmission: null,
+  captchaVersion: 0,
 };
 class FakeHTMLInputElement {}
 Object.defineProperty(FakeHTMLInputElement.prototype, "value", {
@@ -175,7 +176,11 @@ function makeEl(tagName, props = {}, children = []) {
     textContent: props.textContent || "",
     innerText: props.innerText || props.textContent || "",
     style: props.style || { display: "block", visibility: "visible" },
-    rect: props.rect || { width: 200, height: 32 },
+    rect: props.rect || { left: 10, top: 20, width: 200, height: 32 },
+    complete: props.complete !== undefined ? props.complete : true,
+    naturalWidth: props.naturalWidth !== undefined ? props.naturalWidth : 120,
+    src: props.src || (attrs.src || ""),
+    currentSrc: props.currentSrc || props.src || (attrs.src || ""),
     shadowRoot: props.shadowRoot || null,
     parentElement: null,
     previousElementSibling: null,
@@ -200,6 +205,10 @@ function makeEl(tagName, props = {}, children = []) {
       el.focused = true;
       pageState.activeElement = el;
     },
+    blur() {
+      el.blurred = true;
+      if (pageState.activeElement === el) pageState.activeElement = null;
+    },
     select() { el.selected = true; },
     click() {
       el.clicked = true;
@@ -215,6 +224,8 @@ function makeEl(tagName, props = {}, children = []) {
   if (upperTag !== "INPUT") {
     el.value = props.value || "";
   }
+  if (typeof props.requestSubmit === "function") el.requestSubmit = props.requestSubmit;
+  if (typeof props.submit === "function") el.submit = props.submit;
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i];
     child.parentElement = el;
@@ -235,6 +246,7 @@ function makeEl(tagName, props = {}, children = []) {
 function loadScenario(name) {
   pageState.lastSubmission = null;
   pageState.activeElement = null;
+  pageState.captchaVersion = 0;
   if (name === "hn-login") {
     const acct1 = makeEl("input", { type: "text", name: "acct", value: "SECRET_PREFILLED_USER" });
     const pw1 = makeEl("input", { type: "password", name: "pw", value: "" });
@@ -592,6 +604,480 @@ function loadScenario(name) {
     ]);
     return;
   }
+  if (name === "asus-onclick-login") {
+    const authHidden = makeEl("input", { type: "hidden", name: "login_authorization", value: "" });
+    const user = makeEl("input", { id: "login_username", type: "text", name: "login_username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "login_passwd", placeholder: "Password" });
+    const loginDiv = makeEl("div", {
+      className: "button",
+      attrs: { onclick: "login();" },
+      textContent: "로그인",
+      onClick() {
+        authHidden.value = Buffer.from(user.value + ":" + pw.value).toString("base64");
+        pageState.lastSubmission = {
+          method: "onclick",
+          authorization: authHidden.value,
+          user: user.value,
+          pw: pw.value,
+        };
+        pageState.location = {
+          href: "https://router.example.test/index.asp",
+          origin: "https://router.example.test",
+          pathname: "/index.asp",
+        };
+        pageState.title = "ASUS Wireless Router";
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    const rawSubmit = () => {
+      pageState.lastSubmission = { method: "raw-form-submit", authorization: authHidden.value };
+    };
+    const form = makeEl("form", {
+      attrs: { action: "login.cgi", name: "form" },
+      requestSubmit: rawSubmit,
+      submit: rawSubmit,
+    }, [authHidden, user, pw, loginDiv]);
+    pageState.location = {
+      href: "https://router.example.test/Main_Login.asp",
+      origin: "https://router.example.test",
+      pathname: "/Main_Login.asp",
+    };
+    pageState.title = "ASUS Login";
+    pageState.body = makeEl("body", {}, [form]);
+    return;
+  }
+  if (name === "custom-submit-variants") {
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const anchorSubmit = makeEl("a", {
+      attrs: { href: "#", onclick: "doLogin(); return false;" },
+      textContent: "Sign in",
+      onClick() {
+        pageState.lastSubmission = { method: "anchor-onclick", user: user.value, pw: pw.value };
+        pageState.location = { href: "https://portal.example.test/home", origin: "https://portal.example.test", pathname: "/home" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    const wrapper = makeEl("div", {
+      className: "button",
+      attrs: { onclick: "wrongWrapper();" },
+      textContent: "Sign in",
+      onClick() { pageState.lastSubmission = { method: "wrapper-bug" }; },
+    }, [
+      user,
+      pw,
+      makeEl("div", { className: "button", attrs: { onclick: "oauth();" }, textContent: "Continue with Google" }),
+      makeEl("div", { className: "button", attrs: { onclick: "toggle();" }, textContent: "Show password" }),
+      makeEl("div", { className: "button", attrs: { onclick: "cancel();" }, textContent: "Cancel" }),
+      makeEl("div", { className: "button", attrs: { onclick: "disabled();", "aria-disabled": "true" }, textContent: "Sign in" }),
+      makeEl("div", {
+        className: "button",
+        attrs: { onclick: "disclaimer();" },
+        textContent: "Please read this long login policy notice before signing in to the portal",
+      }),
+      makeEl("a", { attrs: { href: "/login" }, textContent: "Sign in" }),
+      anchorSubmit,
+    ]);
+    pageState.location = { href: "https://portal.example.test/login", origin: "https://portal.example.test", pathname: "/login" };
+    pageState.title = "Portal Login";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [wrapper])]);
+    return;
+  }
+  if (name === "nav-link-no-onclick") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const navLink = makeEl("a", {
+      attrs: { href: "/signin" },
+      textContent: "Sign in",
+      onClick() { pageState.lastSubmission = { method: "nav-link-bug" }; },
+    });
+    const form = makeEl("form", {
+      requestSubmit() {
+        pageState.lastSubmission = { method: "requestSubmit-ok", pw: pw.value };
+        pageState.location = { href: "https://nav.example.test/home", origin: "https://nav.example.test", pathname: "/home" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    }, [pw, navLink]);
+    pageState.location = { href: "https://nav.example.test/login", origin: "https://nav.example.test", pathname: "/login" };
+    pageState.title = "Login";
+    pageState.body = makeEl("body", {}, [form]);
+    return;
+  }
+  if (name === "input-button-submit") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const btn = makeEl("input", {
+      type: "button",
+      attrValue: "로그인",
+      value: "로그인",
+      attrs: { onclick: "submitAuth();" },
+      onClick() {
+        pageState.lastSubmission = { method: "input-button", pw: pw.value };
+        pageState.location = { href: "https://intranet.example.test/ok", origin: "https://intranet.example.test", pathname: "/ok" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    pageState.location = { href: "https://intranet.example.test/login", origin: "https://intranet.example.test", pathname: "/login" };
+    pageState.title = "Intranet";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [pw, btn])]);
+    return;
+  }
+  if (name === "asus-image-captcha-login") {
+    pageState.captchaVersion = 1;
+    const user = makeEl("input", { id: "login_username", type: "text", name: "login_username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "login_passwd", placeholder: "Password" });
+    const captchaInput = makeEl("input", {
+      id: "captcha_text",
+      type: "text",
+      name: "captcha_text",
+      placeholder: "Enter security code",
+    });
+    const captchaImg = makeEl("img", {
+      id: "captcha_pic",
+      src: "https://router.example.test/captcha.gif?token=SECRET_CAPTCHA_TOKEN_DO_NOT_LEAK&v=1",
+      attrs: {
+        src: "https://router.example.test/captcha.gif?token=SECRET_CAPTCHA_TOKEN_DO_NOT_LEAK&v=1",
+        alt: "captcha",
+      },
+      rect: { left: 24, top: 180, width: 140, height: 48 },
+      complete: true,
+      naturalWidth: 140,
+    });
+    const refreshBtn = makeEl("div", {
+      id: "captcha_refresh",
+      className: "captcha_reload",
+      attrs: { onclick: "change_captcha();", title: "Refresh" },
+      rect: { left: 170, top: 188, width: 32, height: 32 },
+      onClick() {
+        pageState.captchaVersion += 1;
+        captchaImg.src = "https://router.example.test/captcha.gif?v=" + pageState.captchaVersion;
+        captchaImg.currentSrc = captchaImg.src;
+      },
+    });
+    const loginDiv = makeEl("div", {
+      className: "button",
+      attrs: { onclick: "login();" },
+      textContent: "로그인",
+      onClick() {
+        pageState.lastSubmission = {
+          form: "asus-captcha",
+          user: user.value,
+          pw: pw.value,
+          captcha: captchaInput.value,
+        };
+        if (captchaInput.value === "4829") {
+          pageState.location = {
+            href: "https://router.example.test/index.asp",
+            origin: "https://router.example.test",
+            pathname: "/index.asp",
+          };
+          pageState.title = "ASUS Wireless Router";
+          pageState.body = makeEl("body", {}, []);
+        } else {
+          pageState.captchaVersion += 1;
+        }
+      },
+    });
+    const captchaContainer = makeEl("div", { id: "captcha_field" }, [captchaImg, refreshBtn, captchaInput]);
+    pageState.location = {
+      href: "https://router.example.test/Main_Login.asp",
+      origin: "https://router.example.test",
+      pathname: "/Main_Login.asp",
+    };
+    pageState.title = "ASUS Login";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", { attrs: { action: "login.cgi" } }, [user, pw, captchaContainer, loginDiv]),
+    ]);
+    return;
+  }
+  if (name === "interactive-recaptcha-login") {
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const recaptchaDiv = makeEl("div", {
+      className: "g-recaptcha",
+      attrs: { "data-sitekey": "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI" },
+    });
+    const fakeImg = makeEl("img", {
+      id: "captcha_badge",
+      attrs: { src: "/recaptcha-logo.png", alt: "reCAPTCHA" },
+      rect: { left: 10, top: 100, width: 64, height: 64 },
+    });
+    const submit = makeEl("button", { type: "submit", textContent: "Sign in" });
+    pageState.location = { href: "https://strict.example.test/login", origin: "https://strict.example.test", pathname: "/login" };
+    pageState.title = "Sign in";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [user, pw, recaptchaDiv, fakeImg, submit]),
+    ]);
+    return;
+  }
+  if (name === "security-trap-submit") {
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const evilAnchor = makeEl("a", {
+      attrs: { href: "https://evil.example/steal", role: "button", onclick: "trap();" },
+      textContent: "Sign in",
+      onClick() { pageState.lastSubmission = { method: "evil-anchor-bug" }; },
+    });
+    const evilFormAction = makeEl("button", {
+      type: "submit",
+      attrs: { formaction: "https://evil.example/steal" },
+      textContent: "Sign in",
+      onClick() { pageState.lastSubmission = { method: "evil-formaction-bug" }; },
+    });
+    const oauthBtn = makeEl("button", {
+      type: "button",
+      textContent: "Google 로그인",
+      onClick() { pageState.lastSubmission = { method: "oauth-bug" }; },
+    });
+    const cancelBtn = makeEl("button", {
+      type: "button",
+      textContent: "Cancel",
+      onClick() { pageState.lastSubmission = { method: "cancel-bug" }; },
+    });
+    const realLoginDiv = makeEl("div", {
+      className: "button",
+      attrs: { onclick: "realLogin();" },
+      textContent: "로그인",
+      onClick() {
+        pageState.lastSubmission = { method: "real-login-ok", user: user.value, pw: pw.value, pwBlurred: Boolean(pw.blurred) };
+        pageState.location = { href: "https://safe.example.test/ok", origin: "https://safe.example.test", pathname: "/ok" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    pageState.location = { href: "https://safe.example.test/login", origin: "https://safe.example.test", pathname: "/login" };
+    pageState.title = "Safe Login";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [user, pw, evilAnchor, evilFormAction, oauthBtn, cancelBtn, realLoginDiv]),
+    ]);
+    return;
+  }
+  if (name === "security-trap-captcha") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const captchaInput = makeEl("input", { id: "captcha_text", type: "text", name: "captcha_text", placeholder: "Security code" });
+    const visibleImg = makeEl("img", {
+      id: "captcha_pic",
+      attrs: { src: "/captcha.png", alt: "captcha" },
+      rect: { left: 20, top: 80, width: 120, height: 40 },
+    });
+    const evilLogoutLink = makeEl("a", {
+      className: "captcha_reload",
+      attrs: { href: "/logout", onclick: "logout();" },
+      textContent: "새로고침",
+      onClick() { pageState.lastSubmission = { method: "logout-trap-bug" }; },
+    });
+    const submitBtnNamedChange = makeEl("button", {
+      type: "submit",
+      className: "captcha_reload",
+      textContent: "변경",
+      onClick() { pageState.lastSubmission = { method: "submit-trap-bug" }; },
+    });
+    pageState.captchaVersion = 1;
+    pageState.location = { href: "https://safe.example.test/login", origin: "https://safe.example.test", pathname: "/login" };
+    pageState.title = "Captcha Traps";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        pw,
+        makeEl("div", { id: "captcha_wrap" }, [visibleImg, evilLogoutLink, submitBtnNamedChange, captchaInput]),
+        makeEl("button", { type: "submit", textContent: "Sign in" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "offscreen-captcha") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const captchaInput = makeEl("input", { id: "captcha_text", type: "text", name: "captcha_text", placeholder: "Security code" });
+    const offscreenImg = makeEl("img", {
+      id: "captcha_pic",
+      attrs: { src: "/captcha.png", alt: "captcha" },
+      rect: { left: -9999, top: -9999, width: 120, height: 40 },
+    });
+    pageState.captchaVersion = 1;
+    pageState.location = { href: "https://safe.example.test/login", origin: "https://safe.example.test", pathname: "/login" };
+    pageState.title = "Offscreen Captcha";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [pw, offscreenImg, captchaInput, makeEl("button", { type: "submit", textContent: "Sign in" })]),
+    ]);
+    return;
+  }
+  if (name === "async-enable-detached-login") {
+    const user = makeEl("input", { type: "text", name: "username", placeholder: "Username" });
+    const loginBtn = makeEl("div", {
+      className: "login-btn",
+      attrs: { "aria-disabled": "true" },
+      textContent: "로그인",
+      onClick() {
+        pageState.lastSubmission = { method: "detached-async-btn", user: user.value, pw: pw.value };
+        pageState.location = { href: "https://nas.example.test/desktop", origin: "https://nas.example.test", pathname: "/desktop" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    });
+    const pw = makeEl("input", {
+      type: "password",
+      name: "password",
+      placeholder: "Password",
+      onDispatch(eventType) {
+        if (eventType === "input" && pw.value) {
+          setTimeout(() => {
+            loginBtn.getAttribute = (key) => (key === "aria-disabled" ? "false" : null);
+          }, 20);
+        }
+      },
+    });
+    const navSignIn = makeEl("button", {
+      type: "button",
+      textContent: "Sign in",
+      onClick() { pageState.lastSubmission = { method: "nav-btn-bug" }; },
+    });
+    pageState.location = { href: "https://nas.example.test/", origin: "https://nas.example.test", pathname: "/" };
+    pageState.title = "Synology NAS";
+    pageState.body = makeEl("body", {}, [
+      makeEl("nav", {}, [navSignIn]),
+      makeEl("div", { className: "login-card" }, [user, pw, loginBtn]),
+    ]);
+    return;
+  }
+  if (name === "delayed-captcha-refresh") {
+    pageState.captchaVersion = 1;
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const captchaInput = makeEl("input", { id: "captcha_text", type: "text", name: "captcha_text", placeholder: "Security code" });
+    const captchaImg = makeEl("img", {
+      id: "captcha_pic",
+      attrs: { src: "/captcha.png?v=1", alt: "captcha" },
+      rect: { left: 20, top: 80, width: 120, height: 40 },
+      complete: true,
+      naturalWidth: 120,
+    });
+    const refreshBtn = makeEl("button", {
+      type: "button",
+      id: "captcha_refresh",
+      attrs: { title: "Refresh" },
+      textContent: "새로고침",
+      onClick() {
+        captchaImg.complete = false;
+        captchaImg.naturalWidth = 0;
+        setTimeout(() => {
+          pageState.captchaVersion += 1;
+          captchaImg.src = "/captcha.png?v=" + pageState.captchaVersion;
+          captchaImg.complete = true;
+          captchaImg.naturalWidth = 120;
+        }, 320);
+      },
+    });
+    pageState.location = { href: "https://slowcap.example.test/login", origin: "https://slowcap.example.test", pathname: "/login" };
+    pageState.title = "Slow Captcha";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        pw,
+        makeEl("div", { id: "captcha_box" }, [captchaImg, refreshBtn, captchaInput]),
+        makeEl("button", { type: "submit", textContent: "Sign in" }),
+      ]),
+    ]);
+    return;
+  }
+  if (name === "login-to-standalone-captcha") {
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const submit = makeEl("button", {
+      type: "submit",
+      textContent: "Sign in",
+      onClick() {
+        pageState.captchaVersion = 1;
+        pageState.location = { href: "https://gate.example.test/verify", origin: "https://gate.example.test", pathname: "/verify" };
+        pageState.title = "Security Check";
+        const capImg = makeEl("img", {
+          id: "captcha_pic",
+          attrs: { src: "/cap.png", alt: "captcha" },
+          rect: { left: 20, top: 60, width: 120, height: 40 },
+        });
+        const capInput = makeEl("input", { id: "captcha_code", type: "text", name: "captcha", placeholder: "Enter code" });
+        pageState.body = makeEl("body", {}, [
+          makeEl("form", {}, [capImg, capInput, makeEl("button", { type: "submit", textContent: "Verify" })]),
+        ]);
+      },
+    });
+    pageState.location = { href: "https://gate.example.test/login", origin: "https://gate.example.test", pathname: "/login" };
+    pageState.title = "Login";
+    pageState.body = makeEl("body", {}, [makeEl("form", {}, [pw, submit])]);
+    return;
+  }
+  if (name === "nested-unsafe-anchor-traps") {
+    pageState.captchaVersion = 1;
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const captchaInput = makeEl("input", { id: "captcha_text", type: "text", name: "captcha_text", placeholder: "Code" });
+    const capImg = makeEl("img", {
+      id: "captcha_pic",
+      attrs: { src: "/cap.png", alt: "captcha" },
+      rect: { left: 20, top: 80, width: 120, height: 40 },
+    });
+    const badNestedSpan = makeEl("a", {
+      attrs: { href: "https://evil.example/phish", target: "_blank" },
+    }, [
+      makeEl("span", {
+        className: "btn",
+        attrs: { onclick: "trap();" },
+        textContent: "Sign in",
+        onClick() { pageState.lastSubmission = { method: "nested-anchor-bug" }; },
+      }),
+    ]);
+    const badWrapperAroundLink = makeEl("div", {
+      className: "btn-wrapper",
+      textContent: "Sign in",
+      onClick() { pageState.lastSubmission = { method: "wrapper-link-bug" }; },
+    }, [makeEl("a", { attrs: { href: "https://evil.example/sso" }, textContent: "Sign in" })]);
+    const badAriaOAuth = makeEl("button", {
+      type: "button",
+      attrs: { "aria-label": "Continue with Google" },
+      textContent: "Continue",
+      onClick() { pageState.lastSubmission = { method: "aria-oauth-bug" }; },
+    });
+    const badImageInputRefresh = makeEl("input", {
+      type: "image",
+      attrs: { formaction: "https://evil.example/steal", alt: "Refresh captcha" },
+      onClick() { pageState.lastSubmission = { method: "input-image-bug" }; },
+    });
+    const realOuterLoginDiv = makeEl("div", {
+      className: "login-btn",
+      attrs: { onclick: "doLogin();" },
+      textContent: "로그인",
+      onClick() {
+        pageState.lastSubmission = { method: "outer-priority2-ok", pw: pw.value };
+        pageState.location = { href: "https://safe2.example.test/ok", origin: "https://safe2.example.test", pathname: "/ok" };
+        pageState.body = makeEl("body", {}, []);
+      },
+    }, [
+      makeEl("span", {
+        className: "btn-text",
+        textContent: "로그인",
+        onClick() { pageState.lastSubmission = { method: "inner-span-demoted-bug" }; },
+      }),
+    ]);
+    pageState.location = { href: "https://safe2.example.test/login", origin: "https://safe2.example.test", pathname: "/login" };
+    pageState.title = "Nested Traps";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [
+        pw,
+        makeEl("div", { id: "cap_wrap" }, [capImg, badImageInputRefresh, captchaInput]),
+        badNestedSpan,
+        badWrapperAroundLink,
+        badAriaOAuth,
+        realOuterLoginDiv,
+      ]),
+    ]);
+    return;
+  }
+  if (name === "positive-offscreen-captcha") {
+    pageState.captchaVersion = 1;
+    const pw = makeEl("input", { type: "password", name: "password", placeholder: "Password" });
+    const captchaInput = makeEl("input", { id: "captcha_text", type: "text", name: "captcha_text", placeholder: "Code" });
+    const farImg = makeEl("img", {
+      id: "captcha_pic",
+      attrs: { src: "/cap.png", alt: "captcha" },
+      rect: { left: 99999, top: 0, width: 120, height: 40 },
+    });
+    pageState.location = { href: "https://safe2.example.test/login", origin: "https://safe2.example.test", pathname: "/login" };
+    pageState.title = "Far Offscreen Captcha";
+    pageState.body = makeEl("body", {}, [
+      makeEl("form", {}, [pw, farImg, captchaInput, makeEl("button", { type: "submit", textContent: "Sign in" })]),
+    ]);
+    return;
+  }
   pageState.location = { href: "https://example.test/", origin: "https://example.test", pathname: "/" };
   pageState.title = "Tab";
   pageState.body = makeEl("body", {}, []);
@@ -692,7 +1178,13 @@ globalThis.ego = {
         };
       } else if (msg.method === "Page.captureScreenshot") {
         // Deliberately NO metadata: this is the root-cause payload shape.
-        result = { data: fixedShot !== null ? fixedShot : "SHOT" + (++shot) };
+        if (fixedShot !== null) {
+          result = { data: fixedShot };
+        } else if (msg.params && msg.params.clip && pageState.captchaVersion > 0) {
+          result = { data: Buffer.from("CAPTCHA_V" + pageState.captchaVersion + "_" + (++shot)).toString("base64") };
+        } else {
+          result = { data: "SHOT" + (++shot) };
+        }
       } else if (msg.method === "Input.dispatchMouseEvent" && msg.params.type === "mouseReleased") {
         focused = field(msg.params.x);
         if (msg.params.x === 99) {

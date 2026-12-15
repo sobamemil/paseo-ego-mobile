@@ -16,6 +16,28 @@ export function moved(point: Point) {
   return Math.hypot(point.x, point.y) > 6;
 }
 
+export interface ViewportResponderPolicy {
+  readonly onStartShouldSetPanResponder: () => boolean;
+  readonly onStartShouldSetPanResponderCapture: () => boolean;
+  readonly onMoveShouldSetPanResponder: () => boolean;
+  readonly onMoveShouldSetPanResponderCapture: () => boolean;
+  readonly onPanResponderTerminationRequest: () => boolean;
+  readonly onShouldBlockNativeResponder: () => boolean;
+}
+
+/**
+ * Lock the viewport PanResponder so parent swipe-back or drawer responders
+ * cannot steal pan, scroll, or pinch gestures from the browser stream.
+ */
+export const VIEWPORT_RESPONDER_POLICY: ViewportResponderPolicy = {
+  onStartShouldSetPanResponder: () => true,
+  onStartShouldSetPanResponderCapture: () => true,
+  onMoveShouldSetPanResponder: () => true,
+  onMoveShouldSetPanResponderCapture: () => true,
+  onPanResponderTerminationRequest: () => false,
+  onShouldBlockNativeResponder: () => true,
+};
+
 /** PanResponder gives cumulative displacement, so keep the last dispatched position. */
 export function wheelStep(previous: ScrollState | null, position: Point, at: number, release = false) {
   if (!previous && !moved(position)) return null;

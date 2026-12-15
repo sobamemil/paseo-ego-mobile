@@ -19,6 +19,8 @@ export interface HandoffWatcherDeps {
   wasSelfReleased: (spaceId: number) => boolean;
   notify: (input: HandoffNotificationInput) => unknown | Promise<unknown>;
   onSummary: (summary: HandoffSummary) => void;
+  /** Called when a space transitions into user handoff waiting state. */
+  onSpaceEnteredWaiting?: (spaceId: number) => void;
   /** Override for tests. */
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -130,6 +132,9 @@ export function createHandoffWatcher(deps: HandoffWatcherDeps): HandoffWatcher {
           knownOwnership.set(space.id, space.ownership);
           const enteredWaiting = previous !== "agentDelegatedToUser"
             && space.ownership === "agentDelegatedToUser";
+          if (enteredWaiting) {
+            deps.onSpaceEnteredWaiting?.(space.id);
+          }
           if (enteredWaiting && !deps.wasSelfReleased(space.id)) {
             const notifyEnabled = deps.settings().notifyOnHandoff;
             if (notifyEnabled) {

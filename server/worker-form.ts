@@ -3,9 +3,11 @@
 // or raw HTML. Submit paths never log values, URLs, or payloads.
 
 import {
+  formCaptchaReadyBody,
   formFallbackFocusBody,
   formFillBatchBody,
   formInspectBody,
+  formRefreshCaptchaBody,
   formSubmitBody,
   pageFormCore,
 } from "./worker-form-page";
@@ -13,20 +15,27 @@ import {
 export const formHelpersSource = String.raw`
   const FORM_PAGE_CORE = ${JSON.stringify(pageFormCore)};
   const FORM_INSPECT_EXPRESSION = "(() => {" + FORM_PAGE_CORE + ${JSON.stringify(formInspectBody)} + "})()";
+  const FORM_CAPTCHA_READY_EXPRESSION = "(() => {" + FORM_PAGE_CORE + ${JSON.stringify(formCaptchaReadyBody)} + "})()";
   const FORM_FILL_BATCH_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formFillBatchBody)} + "}";
   const FORM_FALLBACK_FOCUS_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formFallbackFocusBody)} + "}";
   const FORM_SUBMIT_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formSubmitBody)} + "}";
-  const FORM_FIELD_KINDS = ["username", "email", "password", "otp", "text"];
+  const FORM_REFRESH_CAPTCHA_FUNCTION = "function(payload) {" + FORM_PAGE_CORE + ${JSON.stringify(formRefreshCaptchaBody)} + "}";
+  const FORM_FIELD_KINDS = ["username", "email", "password", "otp", "captcha", "text"];
+  const MAX_CAPTCHA_IMAGE_BASE64 = 96 * 1024;
+  const CAPTCHA_REFRESH_SETTLE_INITIAL_MS = 180;
+  const CAPTCHA_REFRESH_SETTLE_POLL_MS = 120;
+  const CAPTCHA_REFRESH_SETTLE_MAX_MS = 900;
+  const FORM_POST_FILL_SETTLE_MS = 60;
   const FORM_SETTLE_POLL_MS = 150;
-  const FORM_SETTLE_MAX_MS = 1800;
+  const FORM_SETTLE_MAX_MS = 3000;
   const PEEK_CDP_TIMEOUT_MS = 4000;
 
-  async function resolveGlobalObjectId(spaceId, session) {
+  async function resolveGlobalObjectId(spaceId, session, timeoutMs) {
     const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
       expression: "globalThis",
       returnByValue: false,
       silent: true,
-    }, session).catch(() => null);
+    }, session, timeoutMs).catch(() => null);
     const objectId = evaluation?.result?.objectId;
     return typeof objectId === "string" && objectId ? objectId : null;
   }
@@ -36,14 +45,14 @@ export const formHelpersSource = String.raw`
     await sendCDP(spaceId, "Runtime.releaseObject", { objectId }, session, PEEK_CDP_TIMEOUT_MS).catch(() => {});
   }
 
-  async function callFormFunction(spaceId, session, objectId, functionDeclaration, payload) {
+  async function callFormFunction(spaceId, session, objectId, functionDeclaration, payload, timeoutMs) {
     return sendCDP(spaceId, "Runtime.callFunctionOn", {
       objectId,
       functionDeclaration,
       arguments: [{ value: payload }],
       returnByValue: true,
       silent: true,
-    }, session);
+    }, session, timeoutMs);
   }
 
   function clipCodePoints(text, limit) {
@@ -88,13 +97,17 @@ export const formHelpersSource = String.raw`
     const isAuthForm = raw.isAuthForm === true;
     const hasOAuthOrCaptcha = raw.hasOAuthOrCaptcha === true;
     if (fields.length === 0 && !(isAuthForm && hasOAuthOrCaptcha)) return null;
-    return {
+    const snapshot = {
       signature: clipCodePoints(raw.signature, 128),
       isAuthForm,
       fields,
       submitLabel: typeof raw.submitLabel === "string" && raw.submitLabel ? clipCodePoints(raw.submitLabel, 32) : null,
       hasOAuthOrCaptcha,
     };
+    if (raw.requiresLiveScreen === true) {
+      snapshot.requiresLiveScreen = true;
+    }
+    return snapshot;
   }
 
   function isInlineSubmitCompleted(form) {
@@ -122,13 +135,162 @@ export const formHelpersSource = String.raw`
     ).catch(() => {});
   }
 
-  async function inspectForm(spaceId, session, timeoutMs) {
+  function normalizeCaptchaBox(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const x = Number(raw.x);
+    const y = Number(raw.y);
+    const width = Math.round(Number(raw.width));
+    const height = Math.round(Number(raw.height));
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 16384 || y > 32768) return null;
+    if (!Number.isInteger(width) || !Number.isInteger(height)) return null;
+    if (width < 32 || width > 600 || height < 16 || height > 240) return null;
+    const fieldId = typeof raw.fieldId === "string" && raw.fieldId ? clipCodePoints(raw.fieldId, 32) : null;
+    return { x, y, width, height, fieldId, canRefresh: raw.canRefresh === true };
+  }
+
+  async function captureCaptchaImage(spaceId, session, box, timeoutMs) {
+    const scale = box.width <= 300 && box.height <= 120 ? 2 : 1;
+    const pngShot = await sendCDP(spaceId, "Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+      captureBeyondViewport: true,
+      clip: { x: box.x, y: box.y, width: box.width, height: box.height, scale },
+    }, session, timeoutMs).catch(() => null);
+    if (pngShot && typeof pngShot.data === "string" && pngShot.data.length > 0 && pngShot.data.length <= MAX_CAPTCHA_IMAGE_BASE64) {
+      return {
+        mimeType: "image/png",
+        dataBase64: pngShot.data,
+        width: box.width,
+        height: box.height,
+        fieldId: box.fieldId,
+        canRefresh: box.canRefresh,
+      };
+    }
+    const jpegShot = await sendCDP(spaceId, "Page.captureScreenshot", {
+      format: "jpeg",
+      quality: 82,
+      fromSurface: true,
+      captureBeyondViewport: true,
+      clip: { x: box.x, y: box.y, width: box.width, height: box.height, scale: 1 },
+    }, session, timeoutMs).catch(() => null);
+    if (jpegShot && typeof jpegShot.data === "string" && jpegShot.data.length > 0 && jpegShot.data.length <= MAX_CAPTCHA_IMAGE_BASE64) {
+      return {
+        mimeType: "image/jpeg",
+        dataBase64: jpegShot.data,
+        width: box.width,
+        height: box.height,
+        fieldId: box.fieldId,
+        canRefresh: box.canRefresh,
+      };
+    }
+    return null;
+  }
+
+  async function inspectForm(spaceId, session, timeoutMs, includeCaptchaImage = true) {
     const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
       expression: FORM_INSPECT_EXPRESSION,
       returnByValue: true,
       silent: true,
     }, session, timeoutMs).catch(() => null);
-    return normalizeFormSnapshot(evaluation?.result?.value);
+    const payload = evaluation?.result?.value;
+    const rawSnapshot = payload && typeof payload === "object" && "snapshot" in payload ? payload.snapshot : payload;
+    const normalized = normalizeFormSnapshot(rawSnapshot);
+    if (!normalized) return null;
+    const captchaBox = payload && typeof payload === "object" && "captchaBox" in payload
+      ? normalizeCaptchaBox(payload.captchaBox)
+      : null;
+    if (includeCaptchaImage && captchaBox && normalized.isAuthForm) {
+      const captured = await captureCaptchaImage(spaceId, session, captchaBox, timeoutMs);
+      if (captured) {
+        normalized.captchaImage = captured;
+      } else {
+        normalized.hasOAuthOrCaptcha = true;
+        normalized.requiresLiveScreen = true;
+      }
+    }
+    return normalized;
+  }
+
+  async function waitForCaptchaReady(spaceId, session, timeoutMs) {
+    const deadline = Date.now() + CAPTCHA_REFRESH_SETTLE_MAX_MS;
+    await new Promise((resolve) => setTimeout(resolve, CAPTCHA_REFRESH_SETTLE_INITIAL_MS));
+    while (Date.now() < deadline) {
+      const evaluation = await sendCDP(spaceId, "Runtime.evaluate", {
+        expression: FORM_CAPTCHA_READY_EXPRESSION,
+        returnByValue: true,
+        silent: true,
+      }, session, timeoutMs).catch(() => null);
+      if (evaluation?.result?.value === true) return;
+      await new Promise((resolve) => setTimeout(resolve, CAPTCHA_REFRESH_SETTLE_POLL_MS));
+    }
+  }
+
+  async function executeRefreshCaptchaUnlocked(spaceId, targetId, session, signature, timeoutMs) {
+    const globalObjectId = await resolveGlobalObjectId(spaceId, session, timeoutMs);
+    if (!globalObjectId) {
+      return { status: 200, body: { ok: false, form: null, reason: "refresh_captcha_failed" } };
+    }
+    let refreshResult = null;
+    try {
+      const refreshEval = await callFormFunction(
+        spaceId,
+        session,
+        globalObjectId,
+        FORM_REFRESH_CAPTCHA_FUNCTION,
+        { signature },
+        timeoutMs,
+      );
+      refreshResult = refreshEval?.result?.value;
+    } finally {
+      await releaseGlobalObjectId(spaceId, session, globalObjectId);
+    }
+    if (!refreshResult || !refreshResult.ok) {
+      const [latestForm, latestUrl] = await Promise.all([
+        inspectForm(spaceId, session, timeoutMs),
+        readPageUrl(spaceId, session, timeoutMs),
+      ]);
+      const reason = refreshResult?.reason === "form_changed" ? "form_changed" : "refresh_unavailable";
+      return {
+        status: 200,
+        body: {
+          ok: false,
+          form: latestForm,
+          url: latestUrl,
+          reason,
+        },
+      };
+    }
+    await waitForCaptchaReady(spaceId, session, timeoutMs);
+    const [updatedForm, updatedUrl] = await Promise.all([
+      inspectForm(spaceId, session, timeoutMs),
+      readPageUrl(spaceId, session, timeoutMs),
+    ]);
+    const stream = streams.get(spaceId + ":" + targetId);
+    if (stream) {
+      void stream.sendState();
+      void stream.capture();
+    }
+    const formChanged = !updatedForm || !updatedForm.isAuthForm || updatedForm.signature !== signature;
+    if (formChanged) {
+      return {
+        status: 200,
+        body: {
+          ok: false,
+          form: updatedForm,
+          url: updatedUrl,
+          reason: "form_changed",
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: Boolean(updatedForm.captchaImage),
+        form: updatedForm,
+        url: updatedUrl,
+        reason: updatedForm.captchaImage ? undefined : "refresh_captcha_failed",
+      },
+    };
   }
 
   async function readPageUrl(spaceId, session, timeoutMs) {
@@ -163,24 +325,29 @@ export const formHelpersSource = String.raw`
     let updatedUrl = "";
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, FORM_SETTLE_POLL_MS));
+      const pollTimeout = Math.min(PEEK_CDP_TIMEOUT_MS, Math.max(800, deadline - Date.now()));
       const [form, currentUrl] = await Promise.all([
-        inspectForm(spaceId, session),
-        readPageUrl(spaceId, session),
+        inspectForm(spaceId, session, pollTimeout, false),
+        readPageUrl(spaceId, session, pollTimeout),
       ]);
       updatedForm = form;
       updatedUrl = currentUrl;
       const urlChanged = Boolean(updatedUrl && initialUrl && updatedUrl !== initialUrl);
       const formTransitioned = !updatedForm || !updatedForm.isAuthForm || updatedForm.signature !== signature;
       if (urlChanged || formTransitioned || Date.now() >= deadline) {
+        if (updatedForm && updatedForm.isAuthForm) {
+          const withImage = await inspectForm(spaceId, session, PEEK_CDP_TIMEOUT_MS, true);
+          if (withImage) updatedForm = withImage;
+        }
         return { updatedForm, updatedUrl };
       }
     }
   }
 
-  async function executeFormSubmitUnlocked(spaceId, targetId, session, signature, values, submit) {
+  async function executeFormSubmitUnlocked(spaceId, targetId, session, signature, values, submit, timeoutMs) {
     const [currentForm, initialUrl] = await Promise.all([
-      inspectForm(spaceId, session),
-      readPageUrl(spaceId, session),
+      inspectForm(spaceId, session, timeoutMs, false),
+      readPageUrl(spaceId, session, timeoutMs),
     ]);
     if (!currentForm) {
       return {
@@ -190,21 +357,25 @@ export const formHelpersSource = String.raw`
     }
     if (!currentForm.isAuthForm || currentForm.fields.length === 0) {
       const reason = currentForm.signature === signature ? "not_auth_form" : "form_changed";
+      const fullForm = currentForm.isAuthForm
+        ? (await inspectForm(spaceId, session, timeoutMs, true)) ?? currentForm
+        : currentForm;
       return {
         status: 200,
-        body: { ok: false, submitted: false, reason, form: currentForm, url: initialUrl },
+        body: { ok: false, submitted: false, reason, form: fullForm, url: initialUrl },
       };
     }
     if (currentForm.signature !== signature) {
+      const fullForm = (await inspectForm(spaceId, session, timeoutMs, true)) ?? currentForm;
       return {
         status: 200,
-        body: { ok: false, submitted: false, reason: "form_changed", form: currentForm, url: initialUrl },
+        body: { ok: false, submitted: false, reason: "form_changed", form: fullForm, url: initialUrl },
       };
     }
 
     const nonEmptyValues = values.filter((entry) => entry.value.length > 0);
     const needsFunctionCall = nonEmptyValues.length > 0 || submit;
-    const globalObjectId = needsFunctionCall ? await resolveGlobalObjectId(spaceId, session) : null;
+    const globalObjectId = needsFunctionCall ? await resolveGlobalObjectId(spaceId, session, timeoutMs) : null;
     if (needsFunctionCall && !globalObjectId) {
       return {
         status: 200,
@@ -221,13 +392,14 @@ export const formHelpersSource = String.raw`
           session,
           globalObjectId,
           FORM_FILL_BATCH_FUNCTION,
-          { signature, values: nonEmptyValues },
+          { signature, values: nonEmptyValues, blurAfterFill: submit },
+          timeoutMs,
         );
         const fillResult = fillEval?.result?.value;
         if (!fillResult || !fillResult.ok) {
           const [latestForm, latestUrl] = await Promise.all([
-            inspectForm(spaceId, session),
-            readPageUrl(spaceId, session),
+            inspectForm(spaceId, session, timeoutMs, true),
+            readPageUrl(spaceId, session, timeoutMs),
           ]);
           return {
             status: 200,
@@ -245,12 +417,13 @@ export const formHelpersSource = String.raw`
             globalObjectId,
             FORM_FALLBACK_FOCUS_FUNCTION,
             { signature, id: fallbackId },
+            timeoutMs,
           );
           const focusResult = focusEval?.result?.value;
           if (!focusResult || !focusResult.ok) {
             const [latestForm, latestUrl] = await Promise.all([
-              inspectForm(spaceId, session),
-              readPageUrl(spaceId, session),
+              inspectForm(spaceId, session, timeoutMs, true),
+              readPageUrl(spaceId, session, timeoutMs),
             ]);
             return {
               status: 200,
@@ -258,12 +431,16 @@ export const formHelpersSource = String.raw`
             };
           }
           if (focusResult.ready === true) {
-            await sendCDP(spaceId, "Input.insertText", { text: entry.value }, session);
+            await sendCDP(spaceId, "Input.insertText", { text: entry.value }, session, timeoutMs);
           }
         }
       }
 
       if (submit) {
+        if (nonEmptyValues.length > 0) {
+          // Give reactive frameworks a short tick to flush validation and enable submit controls.
+          await new Promise((resolve) => setTimeout(resolve, FORM_POST_FILL_SETTLE_MS));
+        }
         let submitNavigated = false;
         const submitEval = await callFormFunction(
           spaceId,
@@ -271,6 +448,7 @@ export const formHelpersSource = String.raw`
           globalObjectId,
           FORM_SUBMIT_FUNCTION,
           { signature, lastFieldId: lastFilledId },
+          timeoutMs,
         ).catch(() => {
           submitNavigated = true;
           return null;
@@ -278,8 +456,8 @@ export const formHelpersSource = String.raw`
         const submitResult = submitEval?.result?.value;
         if (!submitNavigated && submitResult && submitResult.reason === "form_changed") {
           const [latestForm, latestUrl] = await Promise.all([
-            inspectForm(spaceId, session),
-            readPageUrl(spaceId, session),
+            inspectForm(spaceId, session, timeoutMs, true),
+            readPageUrl(spaceId, session, timeoutMs),
           ]);
           return {
             status: 200,
@@ -293,8 +471,8 @@ export const formHelpersSource = String.raw`
             key: "Enter", code: "Enter", text: "\r",
             windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
           };
-          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyDown", ...enterKey }, session);
-          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyUp", ...enterKey }, session);
+          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyDown", ...enterKey }, session, timeoutMs);
+          await sendCDP(spaceId, "Input.dispatchKeyEvent", { type: "keyUp", ...enterKey }, session, timeoutMs);
           didSubmit = true;
         }
       }
@@ -305,8 +483,8 @@ export const formHelpersSource = String.raw`
     const settled = submit
       ? await settleAfterFormSubmit(spaceId, session, initialUrl, signature)
       : {
-        updatedForm: await inspectForm(spaceId, session),
-        updatedUrl: await readPageUrl(spaceId, session),
+        updatedForm: await inspectForm(spaceId, session, timeoutMs, true),
+        updatedUrl: await readPageUrl(spaceId, session, timeoutMs),
       };
     const stream = streams.get(spaceId + ":" + targetId);
     if (stream) {
@@ -482,15 +660,15 @@ export const formRoutes = String.raw`
                 };
               }
               tookOver = true;
-              sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+              sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId, PEEK_CDP_TIMEOUT_MS);
               if (!sessionInfo) {
                 return { status: 404, body: { error: "target_not_in_space" } };
               }
               const result = await executeFormSubmitUnlocked(
-                spaceId, targetId, sessionInfo.sessionId, signature, values, submit,
+                spaceId, targetId, sessionInfo.sessionId, signature, values, submit, PEEK_CDP_TIMEOUT_MS,
               );
               if (result.status === 200 && result.body.ok) {
-                completed = isInlineSubmitCompleted(result.body.form);
+                completed = Boolean(result.body.submitted) && isInlineSubmitCompleted(result.body.form);
                 return { status: 200, body: { ...result.body, completed } };
               }
               return {
@@ -516,7 +694,7 @@ export const formRoutes = String.raw`
           if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
           try {
             return await executeFormSubmitUnlocked(
-              spaceId, targetId, sessionInfo.sessionId, signature, values, submit,
+              spaceId, targetId, sessionInfo.sessionId, signature, values, submit, PEEK_CDP_TIMEOUT_MS,
             );
           } catch {
             // Never surface raw errors that might carry sensitive context.
@@ -524,6 +702,69 @@ export const formRoutes = String.raw`
               status: 200,
               body: { ok: false, submitted: false, reason: "form_submit_failed", form: null, url: "" },
             };
+          } finally {
+            await detachEphemeralSession(spaceId, sessionInfo);
+          }
+        });
+        sendJson(res, outcome.status, outcome.body);
+        return;
+      }
+      if (method === "POST" && pathname === "/form/refresh-captcha") {
+        const body = await readBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid captcha refresh" });
+          return;
+        }
+        const spaceId = parseSpaceId(body.spaceId);
+        const targetId = parseTargetId(body.targetId);
+        const signature = typeof body.signature === "string" ? body.signature.trim() : "";
+        const mode = body.mode === undefined ? "controlled" : String(body.mode);
+        if (spaceId === null || !targetId || !signature || (mode !== "controlled" && mode !== "inline")) {
+          sendJson(res, 400, { error: "invalid captcha refresh" });
+          return;
+        }
+        const outcome = await withSpace(spaceId, async () => {
+          if (mode === "inline") {
+            const space = await findSpace(spaceId);
+            if (!space) {
+              return { status: 200, body: { ok: false, form: null, reason: "space_not_found" } };
+            }
+            const ownership = typeof space.ownership === "string" ? space.ownership : "";
+            if (ownership !== "agentDelegatedToUser") {
+              return { status: 200, body: { ok: false, form: null, reason: "space_not_waiting" } };
+            }
+            let tookOver = false;
+            let sessionInfo = null;
+            peekingSpaces.add(spaceId);
+            try {
+              const takeResult = await ego.takeOverTaskSpace(spaceId);
+              if (ownershipCode(takeResult)) {
+                return { status: 200, body: { ok: false, form: null, reason: "takeover_failed" } };
+              }
+              tookOver = true;
+              sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId, PEEK_CDP_TIMEOUT_MS);
+              if (!sessionInfo) {
+                return { status: 404, body: { error: "target_not_in_space" } };
+              }
+              return await executeRefreshCaptchaUnlocked(
+                spaceId, targetId, sessionInfo.sessionId, signature, PEEK_CDP_TIMEOUT_MS,
+              );
+            } catch {
+              return { status: 200, body: { ok: false, form: null, reason: "refresh_captcha_failed" } };
+            } finally {
+              await detachEphemeralSession(spaceId, sessionInfo);
+              if (tookOver) {
+                await restoreWaitingOwnershipUnlocked(spaceId);
+              }
+              peekingSpaces.delete(spaceId);
+            }
+          }
+          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+          try {
+            return await executeRefreshCaptchaUnlocked(spaceId, targetId, sessionInfo.sessionId, signature);
+          } catch {
+            return { status: 200, body: { ok: false, form: null, reason: "refresh_captcha_failed" } };
           } finally {
             await detachEphemeralSession(spaceId, sessionInfo);
           }

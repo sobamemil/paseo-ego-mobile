@@ -953,6 +953,15 @@ function Controls({
           />
           <OptionSwitchRow
             colors={colors}
+            label={t("settingsAutoResume")}
+            aboutLabel={t("aboutOption", { label: t("settingsAutoResume") })}
+            help={t("settingsAutoResumeHelp")}
+            value={settings.values.autoResumeAgent}
+            disabled={settings.saving}
+            onValueChange={(value) => change({ autoResumeAgent: value })}
+          />
+          <OptionSwitchRow
+            colors={colors}
             label={t("settingsUnassignedBanner")}
             aboutLabel={t("aboutOption", { label: t("settingsUnassignedBanner") })}
             help={t("settingsUnassignedBannerHelp")}

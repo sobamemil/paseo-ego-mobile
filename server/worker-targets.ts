@@ -40,6 +40,9 @@ export const targetRoutes = String.raw`
           }
           try {
             const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId);
+            if (methodName === "Input.insertText" && stream) {
+              stream.nudgeCapture?.();
+            }
             return { status: 200, body: { result: result === undefined ? null : result } };
           } finally {
             await detachEphemeralSession(spaceId, sessionInfo);

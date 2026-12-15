@@ -11,6 +11,7 @@ export interface HybridModeState {
   readonly activeSignature: string | null;
   readonly override: HybridOverride | null;
   readonly pendingInitialMode?: HybridViewMode | null;
+  readonly preferredMode?: HybridViewMode | null;
 }
 
 export type InlineReleaseMode = "hand_to_agent" | "restore";
@@ -80,12 +81,16 @@ export function parseHybridModeParam(raw: string | undefined): HybridViewMode | 
   return null;
 }
 
+function stickyPreferredMode(state: HybridModeState): HybridViewMode | null {
+  return state.preferredMode ?? state.pendingInitialMode ?? null;
+}
+
 export function createInitialHybridState(initialMode?: HybridViewMode | null): HybridModeState {
   if (initialMode === "liveScreen" || initialMode === "quickFill") {
     return {
       activeSignature: null,
       override: null,
-      pendingInitialMode: initialMode,
+      preferredMode: initialMode,
     };
   }
   return INITIAL_HYBRID_STATE;
@@ -94,7 +99,7 @@ export function createInitialHybridState(initialMode?: HybridViewMode | null): H
 export function isQuickFillAvailable(
   form: EgoFormSnapshot | null | undefined,
 ): form is EgoFormSnapshot {
-  return Boolean(form && form.isAuthForm && form.fields.length > 0);
+  return Boolean(form && form.isAuthForm && form.fields.length > 0 && !form.requiresLiveScreen);
 }
 
 export function resolveHybridMode(
@@ -107,22 +112,35 @@ export function resolveHybridMode(
   if (state.override && state.override.signature === form.signature) {
     return state.override.mode;
   }
-  if (state.activeSignature === null && state.pendingInitialMode) {
-    return state.pendingInitialMode;
+  const preferred = stickyPreferredMode(state);
+  if (preferred) {
+    return preferred;
   }
   return "quickFill";
 }
 
 /**
  * Reconcile hybrid mode state with a new form snapshot from the browser.
- * New auth form signatures reset manual overrides and clear draft inputs.
+ * New auth form signatures clear draft inputs while preserving a sticky liveScreen preference.
  */
 export function reconcileHybridForm(
   state: HybridModeState,
   form: EgoFormSnapshot | null | undefined,
 ): HybridReconcileResult {
+  const preferred = stickyPreferredMode(state);
   if (!isQuickFillAvailable(form)) {
-    if (state.activeSignature === null && state.pendingInitialMode) {
+    if (preferred === "liveScreen") {
+      const nextState: HybridModeState =
+        state.activeSignature === null && state.override === null && state.preferredMode === "liveScreen"
+          ? state
+          : { activeSignature: null, override: null, preferredMode: "liveScreen" };
+      return {
+        state: nextState,
+        mode: "liveScreen",
+        resetDrafts: state.activeSignature !== null,
+      };
+    }
+    if (state.activeSignature === null && preferred === "quickFill") {
       return {
         state,
         mode: "liveScreen",
@@ -136,16 +154,25 @@ export function reconcileHybridForm(
     };
   }
   if (state.activeSignature !== form.signature) {
-    const appliedOverride = state.activeSignature === null && state.pendingInitialMode
-      ? { signature: form.signature, mode: state.pendingInitialMode }
-      : null;
-    const nextState: HybridModeState = {
-      activeSignature: form.signature,
-      override: appliedOverride,
-    };
+    const nextState: HybridModeState = preferred === "liveScreen"
+      ? {
+        activeSignature: form.signature,
+        override: { signature: form.signature, mode: "liveScreen" },
+        preferredMode: "liveScreen",
+      }
+      : preferred === "quickFill"
+        ? {
+          activeSignature: form.signature,
+          override: null,
+          preferredMode: "quickFill",
+        }
+        : {
+          activeSignature: form.signature,
+          override: null,
+        };
     return {
       state: nextState,
-      mode: appliedOverride ? appliedOverride.mode : "quickFill",
+      mode: preferred === "liveScreen" ? "liveScreen" : "quickFill",
       resetDrafts: true,
     };
   }
@@ -156,17 +183,34 @@ export function reconcileHybridForm(
   };
 }
 
-/** Apply an explicit user mode switch scoped to the current auth form signature. */
+/** Apply an explicit user mode switch and update the sticky mode preference. */
 export function selectHybridMode(
   form: EgoFormSnapshot | null | undefined,
   mode: HybridViewMode,
 ): HybridModeState {
   if (!isQuickFillAvailable(form)) {
-    return INITIAL_HYBRID_STATE;
+    return mode === "liveScreen"
+      ? createInitialHybridState("liveScreen")
+      : INITIAL_HYBRID_STATE;
   }
   return {
     activeSignature: form.signature,
     override: { signature: form.signature, mode },
+    preferredMode: mode,
+  };
+}
+
+/** Lock sticky liveScreen after direct viewport interaction so follow-up auth steps stay in liveScreen. */
+export function markLiveScreenInteracted(state: HybridModeState): HybridModeState {
+  if (state.preferredMode === "liveScreen" && (!state.override || state.override.mode === "liveScreen")) {
+    return state;
+  }
+  return {
+    activeSignature: state.activeSignature,
+    override: state.activeSignature
+      ? { signature: state.activeSignature, mode: "liveScreen" }
+      : null,
+    preferredMode: "liveScreen",
   };
 }
 

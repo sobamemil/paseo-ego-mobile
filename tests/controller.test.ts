@@ -14,6 +14,7 @@ const SETTINGS: EgoMobileSettings = {
   defaultProfileId: "",
   idleReleaseSeconds: 120,
   enableAgentBindingHook: true,
+  autoResumeAgent: true,
   showUnassignedBanner: true,
   searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
 };
@@ -823,4 +824,81 @@ test("spaceControl serializes take/release per spaceId, blocks stale idle releas
   const afterFailedRelease = await controller.navigate({ spaceId: 1, targetId: "t1", action: "reload" });
   assert.equal(afterFailedRelease.ok, false);
   assert.equal(afterFailedRelease.reason, "control_lease_required");
+});
+
+test("refreshCaptcha enforces controlled and inline leases, suppresses duplicate watcher alerts, and sanitizes errors", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  let clock = 10_000;
+  let suppressedDuringRefresh = false;
+  let failRefresh = false;
+
+  const refreshedForm = {
+    signature: "f1:captcha",
+    isAuthForm: true,
+    fields: [
+      { id: "ego-field-0", kind: "captcha", label: "Security code", placeholder: null, autocomplete: null, hasValue: false },
+    ],
+    submitLabel: "Sign in",
+    hasOAuthOrCaptcha: false,
+    captchaImage: {
+      mimeType: "image/png",
+      dataBase64: "RlJFU0hfUE5H",
+      width: 140,
+      height: 48,
+      fieldId: "ego-field-0",
+      canRefresh: true,
+    },
+  };
+
+  const controller = createController({
+    bridge: {
+      ...fake.bridge,
+      async request(method, path, body) {
+        if (path === "/form/refresh-captcha") {
+          if (failRefresh) throw new Error("bridge exploded with SECRET_CAPTCHA_URL");
+          suppressedDuringRefresh = controller.wasSelfReleased(1);
+          clock += 20;
+          fake.calls.push({ method, path, body: Body.parse(body) });
+          return { ok: true, form: refreshedForm, url: "https://a.test/login" };
+        }
+        return baseRequest(method, path, body);
+      },
+    },
+    settings: () => SETTINGS,
+    now: () => clock,
+  });
+
+  // Controlled mode without lease refuses cleanly.
+  const noLease = await controller.refreshCaptcha({ spaceId: 1, targetId: "t1", signature: "f1:captcha" });
+  assert.deepEqual(noLease, { ok: false, form: null, reason: "control lease required" });
+
+  // Inline mode when uncontrolled succeeds and marks selfReleased.
+  const inlineOk = await controller.refreshCaptcha({
+    spaceId: 1, targetId: "t1", signature: "f1:captcha", mode: "inline",
+  });
+  assert.equal(inlineOk.ok, true);
+  assert.equal(inlineOk.form?.captchaImage?.dataBase64, "RlJFU0hfUE5H");
+  assert.equal(suppressedDuringRefresh, true);
+  assert.equal(controller.wasSelfReleased(1), true);
+
+  // Inline mode refuses with space_in_use once controlled, while controlled mode succeeds.
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  const blocked = await controller.refreshCaptcha({
+    spaceId: 1, targetId: "t1", signature: "f1:captcha", mode: "inline",
+  });
+  assert.deepEqual(blocked, { ok: false, form: null, reason: "space_in_use" });
+
+  const controlledOk = await controller.refreshCaptcha({
+    spaceId: 1, targetId: "t1", signature: "f1:captcha", mode: "controlled",
+  });
+  assert.equal(controlledOk.ok, true);
+
+  // Bridge errors never leak raw detail.
+  failRefresh = true;
+  const failed = await controller.refreshCaptcha({
+    spaceId: 1, targetId: "t1", signature: "f1:captcha", mode: "controlled",
+  });
+  assert.deepEqual(failed, { ok: false, form: null, reason: "refresh_captcha_failed" });
+  assert.equal(JSON.stringify(failed).includes("SECRET_CAPTCHA_URL"), false);
 });

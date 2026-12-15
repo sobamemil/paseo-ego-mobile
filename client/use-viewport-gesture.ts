@@ -4,7 +4,10 @@ import {
   constrainZoom, DEFAULT_ZOOM, mapClientPointToPage, pinchZoom,
   type Point, type Size, type Zoom,
 } from "../shared/geometry";
-import { classifyTap, moved, WHEEL_THROTTLE_MS, wheelStep, type ScrollState, type Tap } from "../shared/gestures";
+import {
+  classifyTap, moved, VIEWPORT_RESPONDER_POLICY, WHEEL_THROTTLE_MS, wheelStep,
+  type ScrollState, type Tap,
+} from "../shared/gestures";
 import { attachWebWheelListener } from "./web";
 
 export interface ViewportGestureHandlers {
@@ -125,7 +128,7 @@ export function useViewportGestures(
     }
 
     return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
+      ...VIEWPORT_RESPONDER_POLICY,
       onPanResponderGrant: () => {
         started = Date.now();
         pinch = scroll = pan = null;

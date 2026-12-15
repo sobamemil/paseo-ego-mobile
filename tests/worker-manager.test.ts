@@ -189,9 +189,129 @@ test("createWorkerBridge handles ENOENT spawn errors safely and uses static stdi
 
   const bootstrap = buildBootstrapLoader("C:\\rt\\worker.mjs", "C:\\rt\\worker-config.json");
   assert.match(bootstrap, /pathToFileURL/);
-  assert.match(bootstrap, /EGO_MOBILE_WORKER_ENTRY/);
-  assert.match(bootstrap, /EGO_MOBILE_CONFIG/);
+  assert.equal(/process\.env\.EGO_MOBILE_(CONFIG|WORKER_ENTRY)/.test(bootstrap), false,
+    "bootstrap loader must never read or mutate shared process.env");
   await bridge.dispose();
+});
+
+test("buildBootstrapLoader isolates per-invocation worker and config paths even when shared process.env is polluted", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const dirA = mkdtempSync(join(tmpdir(), "ego-wm-iso-a-"));
+  const dirB = mkdtempSync(join(tmpdir(), "ego-wm-iso-b-"));
+  t.after(() => {
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  });
+
+  const workerPath = join(dirA, "worker.mjs");
+  const configA = join(dirA, "worker-config.json");
+  const configB = join(dirB, "worker-config.json");
+  const logPath = join(dirA, "loaded.log");
+
+  // Fake worker mirrors worker-source.ts config resolution priority:
+  // import.meta.url ?config=... first, never trusting polluted process.env.
+  writeFileSync(workerPath, [
+    'import { appendFileSync } from "node:fs";',
+    'const metaConfig = new URL(import.meta.url).searchParams.get("config") || "";',
+    'const resolved = metaConfig || globalThis.__EGO_MOBILE_CONFIG || process.env.EGO_MOBILE_CONFIG || "";',
+    `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ resolved, envConfig: process.env.EGO_MOBILE_CONFIG, envEntry: process.env.EGO_MOBILE_WORKER_ENTRY }) + "\\n");`,
+  ].join("\n"));
+
+  const loaderA = buildBootstrapLoader(workerPath, configA);
+  const loaderB = buildBootstrapLoader(workerPath, configB);
+  const scriptA = join(dirA, "boot-a.mjs");
+  const scriptB = join(dirB, "boot-b.mjs");
+  const runnerPath = join(dirA, "runner.mjs");
+  writeFileSync(scriptA, loaderA);
+  writeFileSync(scriptB, loaderB);
+  writeFileSync(runnerPath, [
+    'import { pathToFileURL } from "node:url";',
+    'process.env.EGO_MOBILE_CONFIG = "/var/folders/stale/deleted/worker-config.json";',
+    'process.env.EGO_MOBILE_WORKER_ENTRY = "/var/folders/stale/deleted/worker.mjs";',
+    `await import(pathToFileURL(${JSON.stringify(scriptA)}).href);`,
+    `await import(pathToFileURL(${JSON.stringify(scriptB)}).href);`,
+  ].join("\n"));
+
+  execFileSync(process.execPath, [runnerPath], { encoding: "utf8" });
+  const lines = readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { resolved: string; envConfig: string; envEntry: string });
+  assert.equal(lines.length, 2, "both invocations must execute the worker module without ESM cache suppression");
+  assert.equal(lines[0].resolved, configA);
+  assert.equal(lines[1].resolved, configB);
+  assert.equal(lines[0].envConfig, "/var/folders/stale/deleted/worker-config.json", "must not mutate shared process.env");
+  assert.equal(lines[1].envConfig, "/var/folders/stale/deleted/worker-config.json", "must not mutate shared process.env");
+});
+
+test("real generated worker.mjs ignores polluted process.env and globalThis when launched via buildBootstrapLoader", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { existsSync, writeFileSync } = await import("node:fs");
+  const { buildWorkerScript } = await import("../server/worker-source");
+
+  const dir = mkdtempSync(join(tmpdir(), "ego-wm-real-boot-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const workerPath = join(dir, "worker.mjs");
+  const configPath = join(dir, "worker-config.json");
+  const readyPath = join(dir, "worker-ready.json");
+  const runnerPath = join(dir, "runner.mjs");
+  const token = "isolated-token-0123456789abcdef0123456789abcdef";
+
+  writeFileSync(workerPath, buildWorkerScript(), { mode: 0o600 });
+  writeFileSync(configPath, JSON.stringify({
+    host: "127.0.0.1",
+    token,
+    readyPath,
+    parentPid: process.pid,
+    idleTimeoutMs: 30_000,
+    scriptVersion: 7,
+  }), { mode: 0o600 });
+
+  const loader = buildBootstrapLoader(workerPath, configPath);
+  writeFileSync(runnerPath, [
+    'globalThis.ego = {',
+    '  async getBrowserVersion() { return { currentVersion: "0.6.5" }; },',
+    '  async listTaskSpaces() { return { taskSpaces: [] }; },',
+    '  sendCDPMessage() {},',
+    '};',
+    'process.env.EGO_MOBILE_CONFIG = "/var/folders/stale/deleted/worker-config.json";',
+    'process.env.EGO_MOBILE_WORKER_ENTRY = "/var/folders/stale/deleted/worker.mjs";',
+    'globalThis.__EGO_MOBILE_CONFIG = "/var/folders/stale/deleted/global-config.json";',
+    loader,
+  ].join("\n"));
+
+  const child = spawn(process.execPath, [runnerPath], { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  });
+
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(readyPath)) {
+    if (child.exitCode !== null || Date.now() > deadline) {
+      throw new Error(`worker failed to write readyPath (code=${child.exitCode}): ${stderr}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+
+  const ready = JSON.parse(readFileSync(readyPath, "utf8")) as { port: number; version: string };
+  assert.ok(ready.port > 0);
+  assert.equal(ready.version, "0.6.5");
+
+  const ping = await fetch(`http://127.0.0.1:${ready.port}/ping`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(ping.status, 200);
+  const shutdown = await fetch(`http://127.0.0.1:${ready.port}/shutdown`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(shutdown.status, 200);
 });
 
 test("early exit fails waitForReady immediately without waiting for readyTimeoutMs", async (t) => {

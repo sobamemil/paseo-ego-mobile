@@ -19,6 +19,7 @@ test("is host-scoped with safe defaults", () => {
     defaultProfileId: "",
     idleReleaseSeconds: 120,
     enableAgentBindingHook: true,
+    autoResumeAgent: true,
     showUnassignedBanner: true,
     searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
   });

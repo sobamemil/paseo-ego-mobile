@@ -10,7 +10,7 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 6;
+export const WORKER_SCRIPT_VERSION = 7;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
@@ -74,7 +74,14 @@ async function main() {
     process.stderr.write("ego-mobile worker: ego API missing\n");
     process.exit(1);
   }
-  const configPath = process.env.EGO_MOBILE_CONFIG || globalThis.__EGO_MOBILE_CONFIG;
+  const metaConfig = (() => {
+    try {
+      return new URL(import.meta.url).searchParams.get("config") || "";
+    } catch {
+      return "";
+    }
+  })();
+  const configPath = metaConfig || globalThis.__EGO_MOBILE_CONFIG || process.env.EGO_MOBILE_CONFIG;
   if (!configPath) {
     process.stderr.write("ego-mobile worker: EGO_MOBILE_CONFIG missing\n");
     process.exit(1);

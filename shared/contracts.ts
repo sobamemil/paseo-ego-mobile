@@ -56,8 +56,21 @@ export const EgoDialogSchema = z.object({
 });
 export type EgoDialog = z.infer<typeof EgoDialogSchema>;
 
-export const EgoFormFieldKindSchema = z.enum(["username", "email", "password", "otp", "text"]);
+export const EgoFormFieldKindSchema = z.enum(["username", "email", "password", "otp", "captcha", "text"]);
 export type EgoFormFieldKind = z.infer<typeof EgoFormFieldKindSchema>;
+
+export const MAX_CAPTCHA_IMAGE_BASE64_LENGTH = 96 * 1024;
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export const EgoFormCaptchaImageSchema = z.object({
+  mimeType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  dataBase64: z.string().min(4).max(MAX_CAPTCHA_IMAGE_BASE64_LENGTH).regex(BASE64_RE),
+  width: z.number().int().min(16).max(640),
+  height: z.number().int().min(16).max(320),
+  fieldId: z.string().min(1).max(32).nullable().optional(),
+  canRefresh: z.boolean().default(false),
+});
+export type EgoFormCaptchaImage = z.infer<typeof EgoFormCaptchaImageSchema>;
 
 export const EgoFormFieldSchema = z.object({
   id: z.string(),
@@ -77,6 +90,8 @@ export const EgoFormSnapshotSchema = z.object({
   fields: z.array(EgoFormFieldSchema).max(6),
   submitLabel: z.string().nullable(),
   hasOAuthOrCaptcha: z.boolean(),
+  requiresLiveScreen: z.boolean().optional(),
+  captchaImage: EgoFormCaptchaImageSchema.nullable().optional(),
 });
 export type EgoFormSnapshot = z.infer<typeof EgoFormSnapshotSchema>;
 
@@ -247,6 +262,22 @@ export const egoFormInspectRpc = defineRpc({
     targetId: z.string().nullable().optional(),
     url: z.string().optional(),
     title: z.string().optional(),
+  }),
+});
+
+export const egoFormRefreshCaptchaRpc = defineRpc({
+  name: "ego.form.captcha.refresh",
+  input: z.object({
+    spaceId: z.number().int().nonnegative(),
+    targetId: z.string().min(1),
+    signature: z.string().min(1),
+    mode: z.enum(["controlled", "inline"]).default("controlled"),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    form: EgoFormSnapshotSchema.nullable(),
+    url: z.string().optional(),
+    reason: z.string().optional(),
   }),
 });
 

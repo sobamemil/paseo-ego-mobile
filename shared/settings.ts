@@ -32,6 +32,7 @@ export const EgoMobileSettingsSchema = z.object({
   defaultProfileId: z.string().default(""),
   idleReleaseSeconds: z.number().int().min(30).max(900).default(120),
   enableAgentBindingHook: z.boolean().default(true),
+  autoResumeAgent: z.boolean().default(true),
   showUnassignedBanner: z.boolean().default(true),
   searchEngineUrl: z
     .string()

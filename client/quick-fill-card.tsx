@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator, Keyboard, Pressable, ScrollView, Text, TextInput, View,
+  ActivityIndicator, Image, Keyboard, Pressable, ScrollView, Text, TextInput, View,
   type TextInputProps,
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { hostnameFrom } from "../shared/browser";
-import type { EgoFormField, EgoFormFieldKind, EgoFormSnapshot } from "../shared/contracts";
+import type { EgoFormCaptchaImage, EgoFormField, EgoFormFieldKind, EgoFormSnapshot } from "../shared/contracts";
 import { IconButton } from "./browser-header";
 import type en from "./locales/en.json";
 import { messages } from "./messages";
@@ -23,6 +23,13 @@ export interface QuickFillSubmitResult {
   readonly reason?: string;
 }
 
+export interface QuickFillRefreshResult {
+  readonly ok: boolean;
+  readonly form: EgoFormSnapshot | null;
+  readonly url?: string;
+  readonly reason?: string;
+}
+
 export interface QuickFillCardProps {
   variant?: QuickFillVariant;
   theme: PluginTheme;
@@ -33,6 +40,7 @@ export interface QuickFillCardProps {
   initialNotice?: string | null;
   onClearNotice?(): void;
   onSubmit(values: Array<{ id: string; value: string }>): Promise<QuickFillSubmitResult>;
+  onRefreshCaptcha?(): Promise<QuickFillRefreshResult>;
   onSwitchToLiveScreen(): void;
 }
 
@@ -46,6 +54,7 @@ const FIELD_HINTS: Readonly<Record<EgoFormFieldKind, FieldHintConfig>> = {
   email: { textContentType: "emailAddress", autoComplete: "email", keyboardType: "email-address" },
   password: { textContentType: "password", autoComplete: "current-password", keyboardType: "default" },
   otp: { textContentType: "oneTimeCode", autoComplete: "one-time-code", keyboardType: "default" },
+  captcha: { textContentType: "none", autoComplete: "off", keyboardType: "default" },
   text: { textContentType: "none", autoComplete: "off", keyboardType: "default" },
 };
 const FIELD_KIND_LABEL_KEYS: Readonly<Record<EgoFormFieldKind, keyof typeof en>> = {
@@ -53,12 +62,16 @@ const FIELD_KIND_LABEL_KEYS: Readonly<Record<EgoFormFieldKind, keyof typeof en>>
   email: "fieldKindEmail",
   password: "fieldKindPassword",
   otp: "fieldKindOtp",
+  captcha: "fieldKindCaptcha",
   text: "fieldKindText",
 };
 const NO_FEEDBACK: FeedbackState = { kind: "none" };
 const HTTPS_SCHEME_RE = /^https:\/\//i;
 const CARD_MAX_WIDTH_PIXELS = 440;
 const INLINE_MAX_HEIGHT_PIXELS = 360;
+const INLINE_CAPTCHA_MAX_HEIGHT_PIXELS = 440;
+const CAPTCHA_PREVIEW_MIN_HEIGHT_PIXELS = 44;
+const CAPTCHA_PREVIEW_MAX_HEIGHT_PIXELS = 72;
 const INLINE_SWITCH_HIT_SLOP = { top: 8, bottom: 8, left: 6, right: 6 } as const;
 
 function resolveKeyboardType(field: EgoFormField): TextInputProps["keyboardType"] {
@@ -67,27 +80,61 @@ function resolveKeyboardType(field: EgoFormField): TextInputProps["keyboardType"
 }
 
 export function QuickFillCard({
-  variant = "screen", theme, url, title, form, disabled, initialNotice, onClearNotice, onSubmit, onSwitchToLiveScreen,
+  variant = "screen", theme, url, title, form, disabled, initialNotice, onClearNotice,
+  onSubmit, onRefreshCaptcha, onSwitchToLiveScreen,
 }: QuickFillCardProps) {
   const { t } = useTranslation(messages);
   const colors = theme.colors;
   const isInline = variant === "inline";
   const inputRefs = useRef<Record<string, TextInput | null>>({});
+  const mountedRef = useRef(true);
   const submittingRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const requestGenRef = useRef(0);
   const lastSignatureRef = useRef(form.signature);
+  const valuesRef = useRef<Record<string, string>>({});
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState>(() => (
     initialNotice ? { kind: "updated", message: initialNotice } : NO_FEEDBACK
   ));
 
-  function clearDrafts() { setValues({}); setRevealed({}); }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      valuesRef.current = {};
+    };
+  }, []);
+
+  function clearDrafts() {
+    valuesRef.current = {};
+    setValues({});
+    setRevealed({});
+  }
+
+  function handleSwitchToLiveScreen() {
+    if (submittingRef.current || refreshingRef.current) { return; }
+    clearDrafts();
+    onSwitchToLiveScreen();
+  }
+
+  function updateFieldValue(fieldId: string, text: string) {
+    const next = { ...valuesRef.current, [fieldId]: text };
+    valuesRef.current = next;
+    setValues(next);
+  }
 
   useEffect(() => {
     if (lastSignatureRef.current !== form.signature) {
       lastSignatureRef.current = form.signature;
+      requestGenRef.current += 1;
       submittingRef.current = false;
+      refreshingRef.current = false;
+      setSubmitting(false);
+      setRefreshing(false);
       clearDrafts();
       setFeedback(initialNotice ? { kind: "updated", message: initialNotice } : NO_FEEDBACK);
     }
@@ -97,27 +144,125 @@ export function QuickFillCard({
     if (initialNotice) { setFeedback({ kind: "updated", message: initialNotice }); }
   }, [initialNotice]);
 
-  const canSubmit = !disabled && !submitting
+  const captchaImage = form.captchaImage ?? null;
+  const captchaTargetFieldId = captchaImage
+    ? (captchaImage.fieldId ?? form.fields.find((field) => field.kind === "captcha")?.id ?? null)
+    : null;
+  const canSubmit = !disabled && !submitting && !refreshing
     && form.fields.some((field) => field.hasValue || (values[field.id] ?? "").length > 0);
   const domain = hostnameFrom(url);
   const isHttps = HTTPS_SCHEME_RE.test(url);
 
+  async function handleRefreshCaptcha() {
+    if (!onRefreshCaptcha || !captchaImage?.canRefresh || disabled || submittingRef.current || refreshingRef.current) {
+      return;
+    }
+    const reqGen = ++requestGenRef.current;
+    refreshingRef.current = true;
+    onClearNotice?.();
+    setRefreshing(true);
+    setFeedback(NO_FEEDBACK);
+    const result = await onRefreshCaptcha().catch((): QuickFillRefreshResult => ({
+      ok: false, form: null, reason: "refresh_captcha_failed",
+    }));
+    if (!mountedRef.current || requestGenRef.current !== reqGen) { return; }
+    refreshingRef.current = false;
+    setRefreshing(false);
+    if (result.reason === "stale_target") { return; }
+    if (!result.ok) {
+      if (result.reason === "form_changed") {
+        clearDrafts();
+        setFeedback({ kind: "updated", message: t("formUpdated") });
+        return;
+      }
+      setFeedback({ kind: "failed", message: t("refreshCaptchaFailed") });
+      return;
+    }
+    if (captchaTargetFieldId) {
+      updateFieldValue(captchaTargetFieldId, "");
+    }
+  }
+
+  function renderCaptchaPreview(image: EgoFormCaptchaImage) {
+    const previewHeight = Math.min(
+      CAPTCHA_PREVIEW_MAX_HEIGHT_PIXELS,
+      Math.max(CAPTCHA_PREVIEW_MIN_HEIGHT_PIXELS, image.height),
+    );
+    const uri = "data:" + image.mimeType + ";base64," + image.dataBase64;
+    return (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{
+          flex: 1,
+          borderRadius: isInline ? 10 : 12,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface2,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+        }}>
+          <Image
+            source={{ uri }}
+            resizeMode="contain"
+            accessible
+            accessibilityLabel={t("captchaImage")}
+            style={{ width: "100%", height: previewHeight }}
+          />
+        </View>
+        {image.canRefresh && onRefreshCaptcha && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("refreshCaptcha")}
+            disabled={disabled || submitting || refreshing}
+            onPress={() => void handleRefreshCaptcha()}
+            style={({ pressed }) => ({
+              width: isInline ? 40 : 44,
+              height: isInline ? 40 : 44,
+              borderRadius: isInline ? 10 : 12,
+              backgroundColor: colors.surface2,
+              borderWidth: 1,
+              borderColor: colors.border,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: disabled || submitting || refreshing ? 0.45 : pressed ? 0.65 : 1,
+            })}
+          >
+            {refreshing ? (
+              <ActivityIndicator size="small" color={colors.foreground} />
+            ) : (
+              <Icon name="RefreshCw" size={16} color={colors.foreground} />
+            )}
+          </Pressable>
+        )}
+      </View>
+    );
+  }
+
   async function handleSubmit() {
-    if (!canSubmit || submittingRef.current) { return; }
+    const latestValues = valuesRef.current;
+    const hasInput = form.fields.some((field) => field.hasValue || (latestValues[field.id] ?? "").length > 0);
+    if (disabled || !hasInput || submittingRef.current || refreshingRef.current) { return; }
+    const reqGen = ++requestGenRef.current;
     submittingRef.current = true;
     Keyboard.dismiss();
     onClearNotice?.();
     setSubmitting(true);
     setFeedback(NO_FEEDBACK);
     const payload = form.fields
-      .map((field) => ({ id: field.id, value: values[field.id] ?? "" }))
+      .map((field) => ({ id: field.id, value: latestValues[field.id] ?? "" }))
       .filter((entry) => entry.value.length > 0);
     const result = await onSubmit(payload).catch((): QuickFillSubmitResult => ({
       ok: false, submitted: false, form: null, url: "", reason: "form_submit_failed",
     }));
+    if (!mountedRef.current || requestGenRef.current !== reqGen) { return; }
     submittingRef.current = false;
     setSubmitting(false);
-    if (result.reason === "stale_target") { return; }
+    if (result.reason === "stale_target") {
+      clearDrafts();
+      return;
+    }
     if (!result.ok) {
       if (result.reason === "form_changed") {
         clearDrafts();
@@ -144,13 +289,13 @@ export function QuickFillCard({
               {domain || title || t("title")}
             </Text>
           </View>
-          <Pressable accessibilityRole="button" disabled={submitting} hitSlop={INLINE_SWITCH_HIT_SLOP}
-            onPress={onSwitchToLiveScreen}
+          <Pressable accessibilityRole="button" disabled={submitting || refreshing} hitSlop={INLINE_SWITCH_HIT_SLOP}
+            onPress={handleSwitchToLiveScreen}
             style={({ pressed }) => ({
               flexDirection: "row", alignItems: "center", gap: 4, minHeight: 28,
               paddingHorizontal: 10, borderRadius: 14, backgroundColor: colors.surface2,
               borderWidth: 1, borderColor: colors.border,
-              opacity: submitting ? 0.45 : pressed ? 0.6 : 1,
+              opacity: submitting || refreshing ? 0.45 : pressed ? 0.6 : 1,
             })}>
             <Icon name="Monitor" size={12} color={colors.foreground} />
             <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{t("liveScreen")}</Text>
@@ -164,6 +309,7 @@ export function QuickFillCard({
         const hints = FIELD_HINTS[field.kind];
         const isRevealed = Boolean(revealed[field.id]);
         const fieldLabel = field.label || t(FIELD_KIND_LABEL_KEYS[field.fallbackKind ?? field.kind]);
+        const showCaptchaAbove = Boolean(captchaImage && captchaTargetFieldId === field.id);
         return (
           <View key={field.id} style={{ gap: isInline ? 4 : 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -178,6 +324,7 @@ export function QuickFillCard({
                 </Text>
               )}
             </View>
+            {showCaptchaAbove && captchaImage && renderCaptchaPreview(captchaImage)}
             <View style={{
               flexDirection: "row", alignItems: "center", minHeight: isInline ? 40 : 46,
               borderRadius: isInline ? 10 : 12, backgroundColor: colors.surface2,
@@ -187,9 +334,9 @@ export function QuickFillCard({
               <TextInput
                 ref={(node) => { inputRefs.current[field.id] = node; }}
                 value={values[field.id] ?? ""} placeholder={field.placeholder ?? fieldLabel}
-                onChangeText={(text) => setValues((prev) => ({ ...prev, [field.id]: text }))}
+                onChangeText={(text) => updateFieldValue(field.id, text)}
                 placeholderTextColor={colors.foregroundMuted} accessibilityLabel={fieldLabel}
-                editable={!disabled && !submitting} secureTextEntry={isPassword && !isRevealed}
+                editable={!disabled && !submitting && !refreshing} secureTextEntry={isPassword && !isRevealed}
                 autoCapitalize="none" autoCorrect={false} spellCheck={false}
                 textContentType={hints.textContentType} autoComplete={hints.autoComplete}
                 keyboardType={resolveKeyboardType(field)} returnKeyType={isLast ? "go" : "next"}
@@ -206,13 +353,15 @@ export function QuickFillCard({
               />
               {isPassword && (
                 <IconButton theme={theme} icon={isRevealed ? "EyeOff" : "Eye"} size={18}
-                  label={t(isRevealed ? "hideText" : "showText")} disabled={disabled || submitting}
+                  label={t(isRevealed ? "hideText" : "showText")} disabled={disabled || submitting || refreshing}
                   onPress={() => setRevealed((prev) => ({ ...prev, [field.id]: !prev[field.id] }))} />
               )}
             </View>
           </View>
         );
       })}
+
+      {captchaImage && !form.fields.some((field) => field.id === captchaTargetFieldId) && renderCaptchaPreview(captchaImage)}
 
       {feedback.kind !== "none" && (
         <View style={{
@@ -227,11 +376,11 @@ export function QuickFillCard({
               {feedback.message}
             </Text>
           </View>
-          <Pressable accessibilityRole="button" disabled={submitting} onPress={onSwitchToLiveScreen}
+          <Pressable accessibilityRole="button" disabled={submitting || refreshing} onPress={handleSwitchToLiveScreen}
             style={({ pressed }) => ({
               alignSelf: "flex-start", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8,
               backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
-              opacity: submitting ? 0.45 : pressed ? 0.6 : 1,
+              opacity: submitting || refreshing ? 0.45 : pressed ? 0.6 : 1,
             })}>
             <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>{t("checkOnScreen")}</Text>
           </Pressable>
@@ -266,7 +415,7 @@ export function QuickFillCard({
       }}>
         <View style={{ height: 2, backgroundColor: colors.accent }} />
         <ScrollView keyboardShouldPersistTaps="handled" bounces={false}
-          style={{ maxHeight: INLINE_MAX_HEIGHT_PIXELS }}>
+          style={{ maxHeight: captchaImage ? INLINE_CAPTCHA_MAX_HEIGHT_PIXELS : INLINE_MAX_HEIGHT_PIXELS }}>
           {cardBody}
         </ScrollView>
       </View>

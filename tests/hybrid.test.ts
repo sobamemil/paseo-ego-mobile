@@ -9,6 +9,7 @@ import {
   DEFAULT_MOBILE_WIDTH_PIXELS,
   INITIAL_HYBRID_STATE,
   isQuickFillAvailable,
+  markLiveScreenInteracted,
   parseHybridModeParam,
   reconcileFormSubmit,
   reconcileHybridForm,
@@ -68,13 +69,25 @@ test("quickFill is available only for auth forms with at least one field", () =>
   assert.equal(resolveHybridMode(INITIAL_HYBRID_STATE, LOGIN_FORM), "quickFill");
 });
 
-test("manual liveScreen override persists on the same signature and resets on a new auth step", () => {
+test("default auth entry uses quickFill and stays quickFill across multi-step auth transitions", () => {
   const entered = reconcileHybridForm(INITIAL_HYBRID_STATE, LOGIN_FORM);
   assert.equal(entered.mode, "quickFill");
   assert.equal(entered.resetDrafts, true);
   assert.equal(entered.state.activeSignature, LOGIN_FORM.signature);
 
+  const nextStep = reconcileHybridForm(entered.state, OTP_FORM);
+  assert.equal(nextStep.mode, "quickFill");
+  assert.equal(nextStep.resetDrafts, true);
+  assert.equal(nextStep.state.activeSignature, OTP_FORM.signature);
+  assert.equal(nextStep.state.override, null);
+});
+
+test("explicit liveScreen selection sticks across multi-step auth transitions and loading gaps until quickFill is chosen", () => {
+  const entered = reconcileHybridForm(INITIAL_HYBRID_STATE, LOGIN_FORM);
+  assert.equal(entered.mode, "quickFill");
+
   const manualLive = selectHybridMode(LOGIN_FORM, "liveScreen");
+  assert.equal(manualLive.preferredMode, "liveScreen");
   assert.equal(resolveHybridMode(manualLive, LOGIN_FORM), "liveScreen");
 
   // Same signature update (for example a reload or pre-filled value change) respects manual override.
@@ -85,12 +98,35 @@ test("manual liveScreen override persists on the same signature and resets on a 
   assert.equal(sameStep.mode, "liveScreen");
   assert.equal(sameStep.resetDrafts, false);
 
-  // Advancing to a new auth step (2FA / OTP) resets drafts and returns to quickFill automatically.
+  // Direct transition LOGIN_FORM -> OTP_FORM stays in liveScreen while resetting drafts.
   const nextStep = reconcileHybridForm(sameStep.state, OTP_FORM);
-  assert.equal(nextStep.mode, "quickFill");
+  assert.equal(nextStep.mode, "liveScreen");
   assert.equal(nextStep.resetDrafts, true);
   assert.equal(nextStep.state.activeSignature, OTP_FORM.signature);
-  assert.equal(nextStep.state.override, null);
+  assert.equal(nextStep.state.preferredMode, "liveScreen");
+
+  // Loading gap LOGIN_FORM -> null -> OTP_FORM also stays in liveScreen and resets drafts on change.
+  const loadingGap = reconcileHybridForm(manualLive, null);
+  assert.equal(loadingGap.mode, "liveScreen");
+  assert.equal(loadingGap.resetDrafts, true);
+  assert.equal(loadingGap.state.activeSignature, null);
+  assert.equal(loadingGap.state.preferredMode, "liveScreen");
+
+  const afterGap = reconcileHybridForm(loadingGap.state, OTP_FORM);
+  assert.equal(afterGap.mode, "liveScreen");
+  assert.equal(afterGap.resetDrafts, true);
+  assert.equal(afterGap.state.activeSignature, OTP_FORM.signature);
+  assert.equal(afterGap.state.preferredMode, "liveScreen");
+
+  // Explicitly choosing quickFill switches back and clears sticky liveScreen for subsequent steps.
+  const backToQuickFill = selectHybridMode(OTP_FORM, "quickFill");
+  assert.equal(backToQuickFill.preferredMode, "quickFill");
+  assert.equal(resolveHybridMode(backToQuickFill, OTP_FORM), "quickFill");
+
+  const laterAuthStep = reconcileHybridForm(backToQuickFill, LOGIN_FORM);
+  assert.equal(laterAuthStep.mode, "quickFill");
+  assert.equal(laterAuthStep.resetDrafts, true);
+  assert.equal(laterAuthStep.state.activeSignature, LOGIN_FORM.signature);
 });
 
 test("navigating away from an auth form returns to liveScreen and resets drafts", () => {
@@ -107,6 +143,13 @@ test("navigating away from an auth form returns to liveScreen and resets drafts"
 
   // Manual quickFill selection on a non-auth form is ignored cleanly.
   assert.deepEqual(selectHybridMode(SEARCH_FORM, "quickFill"), INITIAL_HYBRID_STATE);
+
+  // Explicit liveScreen selection works even when no auth form is active yet.
+  const stickyLive = selectHybridMode(null, "liveScreen");
+  assert.equal(stickyLive.preferredMode, "liveScreen");
+  const arrivedAuth = reconcileHybridForm(stickyLive, LOGIN_FORM);
+  assert.equal(arrivedAuth.mode, "liveScreen");
+  assert.equal(arrivedAuth.resetDrafts, true);
 });
 
 test("clampEmulationSize and shouldUpdateEmulationSize enforce bounds and resize threshold", () => {
@@ -196,43 +239,82 @@ test("reconcileFormSubmit preserves active form on transient failures and lifts 
   assert.equal(loggedIn.updatedNoticeSignature, null);
 });
 
-test("params.mode === liveScreen starts in liveScreen even on an auth form while keeping Quick Fill toggleable", () => {
+test("params.mode === liveScreen stays in liveScreen across multi-step transitions until quickFill is chosen", () => {
   assert.equal(parseHybridModeParam("liveScreen"), "liveScreen");
   assert.equal(parseHybridModeParam("quickFill"), "quickFill");
   assert.equal(parseHybridModeParam("other"), null);
   assert.equal(parseHybridModeParam(undefined), null);
 
+  const initialQuickFill = createInitialHybridState(parseHybridModeParam("quickFill"));
+  assert.equal(initialQuickFill.preferredMode, "quickFill");
+  assert.equal(resolveHybridMode(initialQuickFill, LOGIN_FORM), "quickFill");
+
   const initial = createInitialHybridState(parseHybridModeParam("liveScreen"));
+  assert.equal(initial.preferredMode, "liveScreen");
   assert.equal(resolveHybridMode(initial, LOGIN_FORM), "liveScreen");
   assert.equal(isQuickFillAvailable(LOGIN_FORM), true);
 
-  // An initial state event before the form loads does not lose the liveScreen override.
+  // An initial state event before the form loads does not lose sticky liveScreen.
   const beforeForm = reconcileHybridForm(initial, null);
   assert.equal(beforeForm.mode, "liveScreen");
   assert.equal(beforeForm.resetDrafts, false);
 
-  // When the auth form arrives, liveScreen is preserved and scoped to that form signature.
+  // When the first auth form arrives, liveScreen is preserved.
   const onForm = reconcileHybridForm(beforeForm.state, LOGIN_FORM);
   assert.equal(onForm.mode, "liveScreen");
+  assert.equal(onForm.resetDrafts, true);
   assert.equal(onForm.state.activeSignature, LOGIN_FORM.signature);
   assert.deepEqual(onForm.state.override, { signature: LOGIN_FORM.signature, mode: "liveScreen" });
+  assert.equal(onForm.state.preferredMode, "liveScreen");
 
-  // Same-signature updates keep liveScreen.
+  // Same-signature updates keep liveScreen without resetting drafts.
   const updatedSame = reconcileHybridForm(onForm.state, {
     ...LOGIN_FORM,
     fields: LOGIN_FORM.fields.map((field) => ({ ...field, hasValue: true })),
   });
   assert.equal(updatedSame.mode, "liveScreen");
+  assert.equal(updatedSame.resetDrafts, false);
 
-  // User can still switch explicitly to quickFill via the header chip.
-  const switched = selectHybridMode(LOGIN_FORM, "quickFill");
-  assert.equal(resolveHybridMode(switched, LOGIN_FORM), "quickFill");
+  // Submitting step 1 through a loading null gap to step 2 (OTP) keeps liveScreen.
+  const betweenSteps = reconcileHybridForm(updatedSame.state, null);
+  assert.equal(betweenSteps.mode, "liveScreen");
+  assert.equal(betweenSteps.resetDrafts, true);
+  assert.equal(betweenSteps.state.preferredMode, "liveScreen");
 
-  // A subsequent new auth step (for example 2FA OTP) resets the consumed initial override.
-  const otpStep = reconcileHybridForm(updatedSame.state, OTP_FORM);
-  assert.equal(otpStep.mode, "quickFill");
+  const otpStep = reconcileHybridForm(betweenSteps.state, OTP_FORM);
+  assert.equal(otpStep.mode, "liveScreen");
+  assert.equal(otpStep.resetDrafts, true);
   assert.equal(otpStep.state.activeSignature, OTP_FORM.signature);
-  assert.equal(otpStep.state.override, null);
+  assert.equal(otpStep.state.preferredMode, "liveScreen");
+
+  // User can still switch explicitly to quickFill via the header chip, which persists to future steps.
+  const switched = selectHybridMode(OTP_FORM, "quickFill");
+  assert.equal(resolveHybridMode(switched, OTP_FORM), "quickFill");
+  assert.equal(switched.preferredMode, "quickFill");
+
+  const nextAfterQuickFill = reconcileHybridForm(switched, LOGIN_FORM);
+  assert.equal(nextAfterQuickFill.mode, "quickFill");
+  assert.equal(nextAfterQuickFill.resetDrafts, true);
+});
+
+test("markLiveScreenInteracted locks liveScreen for subsequent auth forms until quickFill is chosen", () => {
+  const locked = markLiveScreenInteracted(INITIAL_HYBRID_STATE);
+  assert.equal(locked.preferredMode, "liveScreen");
+  // No-op when already locked to liveScreen.
+  assert.equal(markLiveScreenInteracted(locked), locked);
+
+  const authAppeared = reconcileHybridForm(locked, LOGIN_FORM);
+  assert.equal(authAppeared.mode, "liveScreen");
+  assert.equal(authAppeared.resetDrafts, true);
+  assert.equal(authAppeared.state.preferredMode, "liveScreen");
+
+  const otpAppeared = reconcileHybridForm(authAppeared.state, OTP_FORM);
+  assert.equal(otpAppeared.mode, "liveScreen");
+  assert.equal(otpAppeared.resetDrafts, true);
+
+  const switchedToQuickFill = selectHybridMode(OTP_FORM, "quickFill");
+  assert.equal(resolveHybridMode(switchedToQuickFill, OTP_FORM), "quickFill");
+  assert.equal(reconcileHybridForm(switchedToQuickFill, LOGIN_FORM).mode, "quickFill");
 });
 
 test("resolveInlineFormSubmit hands back to agent only on completed login and restores otherwise", () => {
@@ -308,4 +390,18 @@ test("resolveInlineFormSubmit hands back to agent only on completed login and re
   assert.equal(failed.releaseMode, "restore");
   assert.equal(failed.shouldUpdateForm, false);
   assert.equal(failed.nextForm, LOGIN_FORM);
+});
+
+test("requiresLiveScreen keeps interactive CAPTCHA forms on Live Screen while optional OAuth keeps Quick Fill", () => {
+  const oauthOptional: EgoFormSnapshot = { ...LOGIN_FORM, hasOAuthOrCaptcha: true };
+  assert.equal(isQuickFillAvailable(oauthOptional), true);
+  assert.equal(resolveHybridMode(INITIAL_HYBRID_STATE, oauthOptional), "quickFill");
+
+  const interactiveCaptcha: EgoFormSnapshot = {
+    ...LOGIN_FORM,
+    hasOAuthOrCaptcha: true,
+    requiresLiveScreen: true,
+  };
+  assert.equal(isQuickFillAvailable(interactiveCaptcha), false);
+  assert.equal(resolveHybridMode(INITIAL_HYBRID_STATE, interactiveCaptcha), "liveScreen");
 });

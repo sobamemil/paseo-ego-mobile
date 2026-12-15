@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  EgoFormCaptchaImageSchema,
   EgoFormFieldKindSchema,
   EgoFormSnapshotSchema,
   EgoInputEventSchema,
   EgoStreamEventSchema,
   EgoSummaryEventSchema,
   EgoTaskSpaceSchema,
+  MAX_CAPTCHA_IMAGE_BASE64_LENGTH,
   egoEmulationRpc,
   egoFormInspectRpc,
+  egoFormRefreshCaptchaRpc,
   egoFormSubmitRpc,
   egoNavigateRpc,
   egoProfilesListRpc,
@@ -169,7 +172,7 @@ test("stream and summary events parse their documented shapes", () => {
 });
 
 test("form snapshot and form RPC schemas enforce kinds, field caps, and value bounds", () => {
-  for (const kind of ["username", "email", "password", "otp", "text"] as const) {
+  for (const kind of ["username", "email", "password", "otp", "captcha", "text"] as const) {
     assert.equal(EgoFormFieldKindSchema.safeParse(kind).success, true);
   }
   assert.equal(EgoFormFieldKindSchema.safeParse("credit-card").success, false);
@@ -367,6 +370,45 @@ test("searchEngineUrl overrides default search URL and egoProfilesListRpc parses
 
   assert.equal(
     EgoInputEventSchema.safeParse({ kind: "wheel", deltaX: 0, deltaY: 120, x: 100, y: 200 }).success,
+    true,
+  );
+});
+
+test("captcha image schema enforces allowed raster MIME types, dimensions, and base64 cap", () => {
+  const valid = {
+    mimeType: "image/png" as const,
+    dataBase64: "iVBORw0KGgo=",
+    width: 140,
+    height: 48,
+    fieldId: "ego-field-2",
+    canRefresh: true,
+  };
+  assert.equal(EgoFormCaptchaImageSchema.safeParse(valid).success, true);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, mimeType: "image/svg+xml" }).success, false);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, dataBase64: "" }).success, false);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, dataBase64: "not valid base64!" }).success, false);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, dataBase64: "ABC" }).success, false);
+  assert.equal(
+    EgoFormCaptchaImageSchema.safeParse({ ...valid, dataBase64: "A".repeat(MAX_CAPTCHA_IMAGE_BASE64_LENGTH + 1) }).success,
+    false,
+  );
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, width: 10 }).success, false);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, width: 700 }).success, false);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, height: 10 }).success, false);
+  assert.equal(EgoFormCaptchaImageSchema.safeParse({ ...valid, height: 400 }).success, false);
+
+  const parsedInput = egoFormRefreshCaptchaRpc.input.parse({
+    spaceId: 1,
+    targetId: "t1",
+    signature: "f1:abc",
+  });
+  assert.equal(parsedInput.mode, "controlled");
+  assert.equal(
+    egoFormRefreshCaptchaRpc.input.safeParse({ spaceId: 1, targetId: "", signature: "f1:abc" }).success,
+    false,
+  );
+  assert.equal(
+    egoFormRefreshCaptchaRpc.output.safeParse({ ok: true, form: null, reason: "form_changed" }).success,
     true,
   );
 });

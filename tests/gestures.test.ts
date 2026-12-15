@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyTap, wheelStep } from "../shared/gestures";
+import { classifyTap, VIEWPORT_RESPONDER_POLICY, wheelStep } from "../shared/gestures";
 
 test("the first release dispatches immediately and only a nearby second release doubles", () => {
   const tap = { x: 0, y: 0, at: 0 };
@@ -25,4 +25,13 @@ test("live wheels respect slop, throttle incremental deltas and flush only the r
   const end = wheelStep(second.state, { x: 20, y: -32 }, 50, true);
   assert.equal(end?.deltaY, 2.7);
   assert.equal(wheelStep(null, { x: 0, y: 10 }, 50, true)?.deltaY, -13.5);
+});
+
+test("viewport responder policy captures touches and refuses parent termination", () => {
+  assert.equal(VIEWPORT_RESPONDER_POLICY.onStartShouldSetPanResponder(), true);
+  assert.equal(VIEWPORT_RESPONDER_POLICY.onStartShouldSetPanResponderCapture(), true);
+  assert.equal(VIEWPORT_RESPONDER_POLICY.onMoveShouldSetPanResponder(), true);
+  assert.equal(VIEWPORT_RESPONDER_POLICY.onMoveShouldSetPanResponderCapture(), true);
+  assert.equal(VIEWPORT_RESPONDER_POLICY.onPanResponderTerminationRequest(), false);
+  assert.equal(VIEWPORT_RESPONDER_POLICY.onShouldBlockNativeResponder(), true);
 });

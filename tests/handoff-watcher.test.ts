@@ -18,6 +18,7 @@ const SETTINGS: EgoMobileSettings = {
   defaultProfileId: "",
   idleReleaseSeconds: 120,
   enableAgentBindingHook: true,
+  autoResumeAgent: true,
   showUnassignedBanner: true,
   searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
 };
@@ -48,6 +49,7 @@ function watcherWith(
   } = {},
 ) {
   const notifications: Array<{ body: string; spaceId: string }> = [];
+  const enteredWaitingIds: number[] = [];
   const summaries: Array<{
     available: boolean;
     waitingCount: number;
@@ -67,11 +69,12 @@ function watcherWith(
     notify: (input) => {
       notifications.push({ body: input.body, spaceId: input.data.spaceId });
     },
+    onSpaceEnteredWaiting: (spaceId) => enteredWaitingIds.push(spaceId),
     onSummary: (summary) => summaries.push(summary),
     setTimer: (fn, ms) => { timers.push({ fn, ms }); return setTimeout(() => {}, 0); },
     clearTimer: () => {},
   });
-  return { watcher, notifications, summaries, timers };
+  return { watcher, notifications, enteredWaitingIds, summaries, timers };
 }
 
 test("first poll seeds ownership without notifying", async () => {
@@ -109,11 +112,12 @@ test("self-released spaces are suppressed", async () => {
   const spaces: EgoTaskSpace[] = [
     { id: 3, name: "mine", ownership: "agent", recentTabTitles: [] },
   ];
-  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { selfReleased: true });
+  const { watcher, notifications, enteredWaitingIds } = watcherWith(bridgeWith(spaces), { selfReleased: true });
   await watcher.pollOnce();
   spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
   await watcher.pollOnce();
   assert.equal(notifications.length, 0);
+  assert.deepEqual(enteredWaitingIds, [3], "entering waiting still resets resume dedup even inside self-release window");
 });
 
 test("notifications respect the settings toggle", async () => {

@@ -10,7 +10,7 @@ import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "../server/worker-sourc
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.equal(WORKER_SCRIPT_VERSION, 6);
+  assert.equal(WORKER_SCRIPT_VERSION, 7);
   assert.ok(script.length > 1000);
   // Stream settle uses event-driven one-shot setTimeout, never permanent setInterval polling.
   assert.equal(/settleTimer\s*=\s*setInterval/.test(script), false);
@@ -1400,4 +1400,411 @@ test("passive /spaces?passive=1 and /heartbeat do not prevent idle exit when no 
   }
 
   await waitFor(() => exited, 7000, "worker idle exit despite passive polling and heartbeat");
+});
+
+test("QuickFill detects and clicks non-standard onclick submit elements while rejecting false positives", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. ASUSWRT-style <div class="button" onclick="login();">로그인</div> runs JS handler instead of raw form.submit().
+  await worker.setPage("asus-onclick-login");
+  const asusInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const asusForm = (asusInspect.body as {
+    form: { signature: string; isAuthForm: boolean; submitLabel: string | null } | null;
+  }).form;
+  assert.ok(asusForm);
+  assert.equal(asusForm.isAuthForm, true);
+  assert.equal(asusForm.submitLabel, "로그인");
+
+  const asusSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: asusForm.signature,
+    values: [
+      { id: "ego-field-0", value: "admin" },
+      { id: "ego-field-1", value: "router-pass" },
+    ],
+    submit: true,
+  });
+  assert.equal(asusSubmit.status, 200);
+  const asusSubmitBody = asusSubmit.body as { ok: boolean; submitted: boolean; form: unknown; url: string };
+  assert.equal(asusSubmitBody.ok, true);
+  assert.equal(asusSubmitBody.submitted, true);
+  assert.equal(asusSubmitBody.form, null);
+  assert.equal(asusSubmitBody.url, "https://router.example.test/index.asp");
+  assert.deepEqual(await worker.readSubmitted(), {
+    method: "onclick",
+    authorization: Buffer.from("admin:router-pass").toString("base64"),
+    user: "admin",
+    pw: "router-pass",
+  });
+
+  // 2. Rejects wrappers, OAuth, toggle, cancel, disabled, long disclaimers, and plain nav links; clicks <a onclick>.
+  await worker.setPage("custom-submit-variants");
+  const variantInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const variantForm = (variantInspect.body as {
+    form: { signature: string; submitLabel: string | null; hasOAuthOrCaptcha: boolean } | null;
+  }).form;
+  assert.ok(variantForm);
+  assert.equal(variantForm.submitLabel, "Sign in");
+  assert.equal(variantForm.hasOAuthOrCaptcha, true, "OAuth div with onclick still sets hasOAuthOrCaptcha");
+
+  const variantSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: variantForm.signature,
+    values: [
+      { id: "ego-field-0", value: "alice" },
+      { id: "ego-field-1", value: "secret" },
+    ],
+    submit: true,
+  });
+  assert.equal((variantSubmit.body as { ok: boolean }).ok, true);
+  assert.deepEqual(await worker.readSubmitted(), {
+    method: "anchor-onclick",
+    user: "alice",
+    pw: "secret",
+  });
+
+  // 3. Plain <a href="/signin">Sign in</a> without onclick is NEVER selected as submitEl.
+  await worker.setPage("nav-link-no-onclick");
+  const navInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const navForm = (navInspect.body as {
+    form: { signature: string; submitLabel: string | null } | null;
+  }).form;
+  assert.ok(navForm);
+  assert.equal(navForm.submitLabel, null, "plain navigation link must not be chosen as submit button");
+  const navSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: navForm.signature,
+    values: [{ id: "ego-field-0", value: "pw" }],
+    submit: true,
+  });
+  assert.equal((navSubmit.body as { ok: boolean }).ok, true);
+  assert.deepEqual(await worker.readSubmitted(), { method: "requestSubmit-ok", pw: "pw" });
+
+  // 4. <input type="button" onclick="..." value="로그인"> is detected and clicked.
+  await worker.setPage("input-button-submit");
+  const btnInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const btnForm = (btnInspect.body as {
+    form: { signature: string; submitLabel: string | null } | null;
+  }).form;
+  assert.ok(btnForm);
+  assert.equal(btnForm.submitLabel, "로그인");
+  await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: btnForm.signature,
+    values: [{ id: "ego-field-0", value: "pw2" }],
+    submit: true,
+  });
+  assert.deepEqual(await worker.readSubmitted(), { method: "input-button", pw: "pw2" });
+});
+
+test("inline image CAPTCHA is captured via clipped screenshot, refreshed safely, submitted, and interactive CAPTCHA stays live screen", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. ASUSWRT login form with image CAPTCHA + captcha_text + refresh control + onclick submit.
+  await worker.setPage("asus-image-captcha-login");
+  await worker.setSpaces([{ id: 1, name: "router", ownership: "agentDelegatedToUser" }]);
+
+  const inspected = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  assert.equal(inspected.status, 200);
+  const serialized = JSON.stringify(inspected.body);
+  assert.equal(serialized.includes("SECRET_CAPTCHA_TOKEN"), false, "never leaks captcha img src URL");
+  assert.equal(serialized.includes("SECRET_COOKIE"), false, "never leaks cookies");
+
+  const form = (inspected.body as {
+    form: {
+      signature: string;
+      isAuthForm: boolean;
+      hasOAuthOrCaptcha: boolean;
+      submitLabel: string | null;
+      fields: Array<{ id: string; kind: string; label: string }>;
+      captchaImage?: {
+        mimeType: string;
+        dataBase64: string;
+        width: number;
+        height: number;
+        fieldId: string | null;
+        canRefresh: boolean;
+      } | null;
+    } | null;
+    targetId: string | null;
+  }).form;
+  assert.ok(form);
+  assert.equal(form.isAuthForm, true);
+  assert.equal(form.hasOAuthOrCaptcha, false, "inline image CAPTCHA without interactive challenge does not set hasOAuthOrCaptcha");
+  assert.equal(form.submitLabel, "로그인");
+  assert.equal(form.fields.length, 3);
+  assert.equal(form.fields[2].kind, "captcha");
+  assert.ok(form.captchaImage, "must capture cropped CAPTCHA preview image");
+  assert.equal(form.captchaImage.mimeType, "image/png");
+  assert.match(Buffer.from(form.captchaImage.dataBase64, "base64").toString("utf8"), /^CAPTCHA_V1_/);
+  assert.equal(form.captchaImage.width, 140);
+  assert.equal(form.captchaImage.height, 48);
+  assert.equal(form.captchaImage.fieldId, "ego-field-2");
+  assert.equal(form.captchaImage.canRefresh, true);
+
+  const clipCall = worker.calls().find((call) => call.method === "Page.captureScreenshot" && Boolean(call.params?.clip));
+  assert.ok(clipCall, "uses CDP Page.captureScreenshot with clip");
+  assert.deepEqual(clipCall.params?.clip, { x: 24, y: 180, width: 140, height: 48, scale: 2 });
+
+  // 2. Refresh CAPTCHA in inline mode updates image and restores agentDelegatedToUser ownership.
+  const refreshed = await worker.request("POST", "/form/refresh-captcha", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: form.signature,
+    mode: "inline",
+  });
+  assert.equal(refreshed.status, 200);
+  const refreshedBody = refreshed.body as {
+    ok: boolean;
+    form: { signature: string; captchaImage?: { dataBase64: string } | null } | null;
+  };
+  assert.equal(refreshedBody.ok, true);
+  assert.equal(refreshedBody.form?.signature, form.signature);
+  assert.match(
+    Buffer.from(refreshedBody.form?.captchaImage?.dataBase64 ?? "", "base64").toString("utf8"),
+    /^CAPTCHA_V2_/,
+  );
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+
+  // 3. Submitting wrong CAPTCHA stays on login form (completed: false) and returns newly rotated CAPTCHA image
+  // without capturing redundant screenshots during settle polling.
+  const shotsBeforeWrong = worker.count("Page.captureScreenshot");
+  const wrongSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: form.signature,
+    values: [
+      { id: "ego-field-0", value: "admin" },
+      { id: "ego-field-1", value: "pw" },
+      { id: "ego-field-2", value: "0000" },
+    ],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal(wrongSubmit.status, 200);
+  const wrongBody = wrongSubmit.body as {
+    ok: boolean;
+    completed?: boolean;
+    form: { captchaImage?: { dataBase64: string } | null } | null;
+  };
+  assert.equal(wrongBody.ok, true);
+  assert.equal(wrongBody.completed, false);
+  assert.match(
+    Buffer.from(wrongBody.form?.captchaImage?.dataBase64 ?? "", "base64").toString("utf8"),
+    /^CAPTCHA_V3_/,
+  );
+  assert.ok(
+    worker.count("Page.captureScreenshot") - shotsBeforeWrong <= 2,
+    "settle polling must not capture redundant CAPTCHA screenshots on every poll tick",
+  );
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+
+  // 4. Submitting correct CAPTCHA completes login and returns ownership to agent.
+  const rightSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: form.signature,
+    values: [
+      { id: "ego-field-0", value: "admin" },
+      { id: "ego-field-1", value: "pw" },
+      { id: "ego-field-2", value: "4829" },
+    ],
+    submit: true,
+    mode: "inline",
+  });
+  assert.equal(rightSubmit.status, 200);
+  assert.equal((rightSubmit.body as { ok: boolean; completed?: boolean }).ok, true);
+  assert.equal((rightSubmit.body as { completed?: boolean }).completed, true);
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agent");
+
+  // 5. Oversized CAPTCHA image (>96 KB base64) is rejected and falls back to hasOAuthOrCaptcha: true.
+  await worker.setPage("asus-image-captcha-login");
+  await worker.setSpaces([{ id: 1, name: "router", ownership: "agent" }]);
+  await worker.setFixedShot("A".repeat(100 * 1024));
+  const oversized = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const oversizedForm = (oversized.body as {
+    form: { hasOAuthOrCaptcha: boolean; captchaImage?: unknown } | null;
+  }).form;
+  assert.ok(oversizedForm);
+  assert.equal(oversizedForm.captchaImage ?? null, null, "oversized image must be dropped");
+  assert.equal(oversizedForm.hasOAuthOrCaptcha, true, "falls back to Live Screen hint when image capture fails");
+  await worker.setFixedShot(null);
+
+  // 6. Interactive reCAPTCHA / Turnstile / data-sitekey NEVER produces captchaImage, keeps hasOAuthOrCaptcha: true, and sets requiresLiveScreen: true.
+  await worker.setPage("interactive-recaptcha-login");
+  const recaptchaResp = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const recaptchaForm = (recaptchaResp.body as {
+    form: { hasOAuthOrCaptcha: boolean; requiresLiveScreen?: boolean; captchaImage?: unknown } | null;
+  }).form;
+  assert.ok(recaptchaForm);
+  assert.equal(recaptchaForm.hasOAuthOrCaptcha, true);
+  assert.equal(recaptchaForm.requiresLiveScreen, true);
+  assert.equal(recaptchaForm.captchaImage ?? null, null);
+});
+
+test("security guards reject cross-origin/unsafe anchors, trap refresh controls, off-screen CAPTCHAs, and support async-enabled detached buttons", async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  // 1. Rejects external <a role=button>, cross-origin formaction, Google OAuth, and Cancel; picks real onclick div and blurs input.
+  await worker.setPage("security-trap-submit");
+  const trapInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const trapForm = (trapInspect.body as {
+    form: { signature: string; submitLabel: string | null; hasOAuthOrCaptcha: boolean } | null;
+  }).form;
+  assert.ok(trapForm);
+  assert.equal(trapForm.submitLabel, "로그인");
+  assert.equal(trapForm.hasOAuthOrCaptcha, true, "Korean Google OAuth button is detected");
+  const trapSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: trapForm.signature,
+    values: [
+      { id: "ego-field-0", value: "admin" },
+      { id: "ego-field-1", value: "pw-secret" },
+    ],
+    submit: true,
+  });
+  assert.equal((trapSubmit.body as { ok: boolean }).ok, true);
+  assert.deepEqual(await worker.readSubmitted(), {
+    method: "real-login-ok",
+    user: "admin",
+    pw: "pw-secret",
+    pwBlurred: true,
+  });
+
+  // 2. Rejects <a href="/logout"> and <button type="submit">변경</button> as CAPTCHA refresh controls.
+  await worker.setPage("security-trap-captcha");
+  const capTrap = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const capTrapForm = (capTrap.body as {
+    form: { signature: string; captchaImage?: { canRefresh: boolean } | null } | null;
+  }).form;
+  assert.ok(capTrapForm?.captchaImage);
+  assert.equal(capTrapForm.captchaImage.canRefresh, false, "unsafe logout/submit refresh traps must not be selectable");
+
+  // 3. Rejects off-screen negative-coordinate CAPTCHA boxes instead of clamping to (0, 0).
+  await worker.setPage("offscreen-captcha");
+  const offscreen = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const offscreenForm = (offscreen.body as {
+    form: { hasOAuthOrCaptcha: boolean; captchaImage?: unknown } | null;
+  }).form;
+  assert.ok(offscreenForm);
+  assert.equal(offscreenForm.captchaImage ?? null, null);
+  assert.equal(offscreenForm.hasOAuthOrCaptcha, true);
+
+  // 4. Detached SPA login skips <nav> button and clicks nearby <div class="login-btn"> after async enable post-fill.
+  await worker.setPage("async-enable-detached-login");
+  const asyncInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const asyncForm = (asyncInspect.body as {
+    form: { signature: string; isAuthForm: boolean; submitLabel: string | null } | null;
+  }).form;
+  assert.ok(asyncForm);
+  assert.equal(asyncForm.isAuthForm, true);
+  assert.equal(asyncForm.submitLabel, null, "nav button skipped and disabled login-btn excluded before fill");
+
+  const asyncSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: asyncForm.signature,
+    values: [
+      { id: "ego-field-0", value: "nas-admin" },
+      { id: "ego-field-1", value: "nas-pass" },
+    ],
+    submit: true,
+  });
+  assert.equal((asyncSubmit.body as { ok: boolean; submitted: boolean; url: string }).ok, true);
+  assert.equal((asyncSubmit.body as { submitted: boolean }).submitted, true);
+  assert.equal((asyncSubmit.body as { url: string }).url, "https://nas.example.test/desktop");
+  assert.deepEqual(await worker.readSubmitted(), {
+    method: "detached-async-btn",
+    user: "nas-admin",
+    pw: "nas-pass",
+  });
+
+  // 5. Delayed CAPTCHA image reload waits until img.complete === true instead of exiting early at 180ms.
+  await worker.setPage("delayed-captcha-refresh");
+  const slowCapInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const slowCapForm = (slowCapInspect.body as {
+    form: { signature: string; captchaImage?: { dataBase64: string; canRefresh: boolean } | null } | null;
+  }).form;
+  assert.ok(slowCapForm?.captchaImage);
+  assert.equal(slowCapForm.captchaImage.canRefresh, true);
+  assert.match(Buffer.from(slowCapForm.captchaImage.dataBase64, "base64").toString("utf8"), /^CAPTCHA_V1_/);
+  const slowCapRefreshed = await worker.request("POST", "/form/refresh-captcha", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: slowCapForm.signature,
+    mode: "controlled",
+  });
+  const slowRefreshedBody = slowCapRefreshed.body as {
+    ok: boolean;
+    form: { captchaImage?: { dataBase64: string } | null } | null;
+  };
+  assert.equal(slowRefreshedBody.ok, true);
+  assert.match(
+    Buffer.from(slowRefreshedBody.form?.captchaImage?.dataBase64 ?? "", "base64").toString("utf8"),
+    /^CAPTCHA_V2_/,
+  );
+
+  // 6. Inline submit landing on a standalone image CAPTCHA gate NEVER completes prematurely or wakes agent.
+  await worker.setPage("login-to-standalone-captcha");
+  await worker.setSpaces([{ id: 1, name: "gate", ownership: "agentDelegatedToUser" }]);
+  const gateInspect = await worker.request("POST", "/form/inspect", { spaceId: 1 });
+  const gateSig = (gateInspect.body as { form: { signature: string } }).form.signature;
+  const gateSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: gateSig,
+    values: [{ id: "ego-field-0", value: "pw" }],
+    submit: true,
+    mode: "inline",
+  });
+  const gateBody = gateSubmit.body as {
+    ok: boolean;
+    completed?: boolean;
+    form: { isAuthForm: boolean; captchaImage?: { dataBase64: string } | null } | null;
+  };
+  assert.equal(gateBody.ok, true);
+  assert.equal(gateBody.completed, false, "standalone image CAPTCHA gate must keep waiting ownership");
+  assert.equal(gateBody.form?.isAuthForm, true);
+  assert.ok(gateBody.form?.captchaImage);
+  assert.equal((await worker.readEgoState()).spaces[0].ownership, "agentDelegatedToUser");
+
+  // 7. Nested unsafe anchor traps, wrapper-around-link, aria-label OAuth, and <input type=image> refresh are blocked,
+  // while outer priority-2 onclick div wrapping a btn-text span keeps priority 2 and clicks outer div.
+  await worker.setPage("nested-unsafe-anchor-traps");
+  await worker.setSpaces([{ id: 1, name: "safe2", ownership: "agent" }]);
+  const nestedInspect = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const nestedForm = (nestedInspect.body as {
+    form: { signature: string; submitLabel: string | null; captchaImage?: { canRefresh: boolean } | null } | null;
+  }).form;
+  assert.ok(nestedForm);
+  assert.equal(nestedForm.submitLabel, "로그인");
+  assert.equal(nestedForm.captchaImage?.canRefresh, false, "<input type=image> must not be selected as refresh control");
+  const nestedSubmit = await worker.request("POST", "/form/submit", {
+    spaceId: 1,
+    targetId: "t1",
+    signature: nestedForm.signature,
+    values: [{ id: "ego-field-0", value: "pw-nested" }],
+    submit: true,
+  });
+  assert.equal((nestedSubmit.body as { ok: boolean }).ok, true);
+  assert.deepEqual(await worker.readSubmitted(), { method: "outer-priority2-ok", pw: "pw-nested" });
+
+  // 8. Positive far-offscreen CAPTCHA image is rejected and sets requiresLiveScreen: true.
+  await worker.setPage("positive-offscreen-captcha");
+  const posOff = await worker.request("POST", "/form/inspect", { spaceId: 1, targetId: "t1" });
+  const posOffForm = (posOff.body as {
+    form: { hasOAuthOrCaptcha: boolean; requiresLiveScreen?: boolean; captchaImage?: unknown } | null;
+  }).form;
+  assert.ok(posOffForm);
+  assert.equal(posOffForm.captchaImage ?? null, null);
+  assert.equal(posOffForm.hasOAuthOrCaptcha, true);
+  assert.equal(posOffForm.requiresLiveScreen, true);
 });

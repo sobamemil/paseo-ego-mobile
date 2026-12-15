@@ -19,10 +19,12 @@ import {
 } from "../shared/browser";
 import {
   EgoFocusedInputSchema,
+  EgoInputEventSchema,
   EgoSummaryEventSchema,
   egoInputRpc,
   normalizeNavigationUrl,
 } from "../shared/contracts";
+import { createDirectInputQueue } from "../shared/direct-input";
 import { DEFAULT_SEARCH_ENGINE_URL, isValidSearchEngineUrl } from "../shared/settings";
 
 test("locale keys match and both product titles use Ego Mobile", () => {
@@ -198,4 +200,48 @@ test("locale placeholders match between en and ko and avoid legacy or banned tex
   }
   assert.equal(/\bPATH\b/i.test(en.settingsPathHint), false);
   assert.equal(/\bPATH\b/i.test(ko.settingsPathHint), false);
+  assert.equal(en.paste, "Paste");
+  assert.equal(ko.paste, "붙여넣기");
+  assert.equal(en.pastePlaceholder, "Paste text here");
+  assert.equal(ko.pastePlaceholder, "여기에 붙여넣기");
+});
+
+test("inline paste textDelta flushes pending deltas first and preserves exact whitespace", async () => {
+  const wire: string[] = [];
+  const resolvers: Array<(ok: boolean) => void> = [];
+  const queue = createDirectInputQueue((delta) => {
+    wire.push(`delta:${delta.deleteCount}:${delta.insertText}`);
+    return new Promise<boolean>((resolve) => { resolvers.push(resolve); });
+  }, { useSentinel: false });
+
+  queue.update("pre");
+  const pastedSecret = "  p@ss word! ";
+  const pasteEvent = EgoInputEventSchema.parse({
+    kind: "textDelta",
+    deleteCount: 0,
+    insertText: pastedSecret,
+  });
+  const pastePromise = queue.enqueueKey(
+    () => {
+      assert.equal(pasteEvent.kind, "textDelta");
+      wire.push(`paste:${pasteEvent.deleteCount}:${pasteEvent.insertText}`);
+      return new Promise<boolean>((resolve) => { resolvers.push(resolve); });
+    },
+    { cancelOnDeltaFailure: false, nextUseSentinel: false },
+  );
+
+  // Typing queued right after paste waits behind the paste textDelta in a fresh empty segment.
+  queue.update("!");
+  assert.deepEqual(wire, ["delta:0:pre"]);
+
+  resolvers.shift()!(true);
+  await Promise.resolve();
+  assert.deepEqual(wire, ["delta:0:pre", `paste:0:${pastedSecret}`]);
+
+  resolvers.shift()!(true);
+  assert.equal(await pastePromise, true);
+  assert.deepEqual(wire, ["delta:0:pre", `paste:0:${pastedSecret}`, "delta:0:!"]);
+
+  resolvers.shift()!(true);
+  assert.equal(await queue.flush(), true);
 });

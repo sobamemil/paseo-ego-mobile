@@ -3,13 +3,13 @@ import { Keyboard, Pressable, Text, View } from "react-native";
 import { useRpc, useSubscription, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  egoEmulationRpc, egoFormInspectRpc, egoFormSubmitRpc, egoInputRpc, egoNavigateRpc, egoSpaceCloseRpc,
+  egoEmulationRpc, egoFormInspectRpc, egoFormRefreshCaptchaRpc, egoFormSubmitRpc, egoInputRpc, egoNavigateRpc, egoSpaceCloseRpc,
   egoSpaceControlRpc, egoSpaceCreateRpc, egoStatusRpc, egoStreamSubscription,
   egoSummarySubscription, egoTabActionRpc, egoTabsListRpc,
   type EgoFocusedInput, type EgoInputEvent, type EgoStreamEvent, type EgoSummaryEvent, type EgoTab,
 } from "../shared/contracts";
 import {
-  createInitialHybridState, INITIAL_HYBRID_STATE, isQuickFillAvailable, parseHybridModeParam,
+  createInitialHybridState, isQuickFillAvailable, markLiveScreenInteracted, parseHybridModeParam,
   reconcileFormSubmit, reconcileHybridForm, resolveHybridMode, selectHybridMode,
   type HybridModeState, type HybridViewMode,
 } from "../shared/hybrid";
@@ -18,7 +18,7 @@ import { DialogOverlay } from "./dialog-overlay";
 import { InputBar } from "./input-bar";
 import type en from "./locales/en.json";
 import { messages } from "./messages";
-import { QuickFillCard, type QuickFillSubmitResult } from "./quick-fill-card";
+import { QuickFillCard, type QuickFillRefreshResult, type QuickFillSubmitResult } from "./quick-fill-card";
 import { selectedSpaceTitle } from "./space-labels";
 import { SpacesList } from "./spaces-list";
 import { TabsModal } from "./tabs-modal";
@@ -34,6 +34,13 @@ const COMPACT_STREAM_MAX_WIDTH = 640;
 const COMPACT_STREAM_MAX_HEIGHT = 1100;
 const DESKTOP_STREAM_MAX_WIDTH = 1280;
 const DESKTOP_STREAM_MAX_HEIGHT = 900;
+const DIRECT_LIVE_SCREEN_INPUT_KINDS = new Set<EgoInputEvent["kind"]>([
+  "tap",
+  "doubleTap",
+  "insertText",
+  "textDelta",
+  "keyPress",
+]);
 
 const NAVIGATION_ERROR_KEYS: Readonly<Record<string, keyof typeof en>> = {
   invalid_scheme: "navInvalidScheme",
@@ -73,22 +80,53 @@ export function BrowserScreen({ theme, layout, params, onTitleChange }: BrowserS
   const createSpace = useRpc(egoSpaceCreateRpc);
   const closeSpace = useRpc(egoSpaceCloseRpc);
   const [available, setAvailable] = useState<boolean | null>(null);
+  const [checking, setChecking] = useState(false);
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
   const [spaceId, setSpaceId] = useState<number | null>(null);
   const [initialMode, setInitialMode] = useState<HybridViewMode | null>(null);
   const [modeRequestSeq, setModeRequestSeq] = useState(0);
   const [active, setActive] = useState<number | null>(null);
+  const mountedRef = useRef(true);
+  const statusCheckSeqRef = useRef(0);
   useSubscription(egoSummarySubscription, {}, setSummary);
 
   useEffect(() => {
-    const lifecycle = { cancelled: false };
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusCheckSeqRef.current += 1;
+    };
+  }, []);
+
+  const recheckStatus = useCallback(() => {
+    const seq = ++statusCheckSeqRef.current;
+    setChecking(true);
     void status({}).then((result) => {
-      if (!lifecycle.cancelled) { setAvailable(result.available); }
+      if (mountedRef.current && statusCheckSeqRef.current === seq) {
+        setAvailable(result.available);
+      }
     }).catch(() => {
-      if (!lifecycle.cancelled) { setAvailable(false); }
+      if (mountedRef.current && statusCheckSeqRef.current === seq) {
+        setAvailable(false);
+      }
+    }).finally(() => {
+      if (mountedRef.current && statusCheckSeqRef.current === seq) {
+        setChecking(false);
+      }
     });
-    return () => { lifecycle.cancelled = true; };
   }, [status]);
+
+  useEffect(() => {
+    recheckStatus();
+  }, [recheckStatus]);
+
+  useEffect(() => {
+    if (summary?.available === true && available !== true) {
+      statusCheckSeqRef.current += 1;
+      setAvailable(true);
+      setChecking(false);
+    }
+  }, [summary?.available, available]);
 
   const title = selectedSpaceTitle(summary, spaceId);
   useEffect(() => { onTitleChange?.(title); }, [onTitleChange, title]);
@@ -117,9 +155,27 @@ export function BrowserScreen({ theme, layout, params, onTitleChange }: BrowserS
   if (available === null) { return <Loading />; }
   if (!available) {
     return (
-      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, backgroundColor: theme.colors.surface0 }}>
+      <View style={{
+        flex: 1, alignItems: "center", justifyContent: "center", gap: 12,
+        paddingHorizontal: 24, backgroundColor: theme.colors.surface0,
+      }}>
         <Icon name="Globe" size={28} color={theme.colors.foregroundMuted} />
-        <Text style={{ color: theme.colors.foregroundMuted }}>{t("notAvailable")}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, textAlign: "center" }}>{t("notAvailable")}</Text>
+        <Pressable
+          onPress={recheckStatus}
+          disabled={checking}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: checking, busy: checking }}
+          style={{
+            minHeight: 44, justifyContent: "center", paddingHorizontal: 18,
+            backgroundColor: theme.colors.accent, borderRadius: 22,
+            opacity: checking ? 0.6 : 1,
+          }}
+        >
+          <Text style={{ color: theme.colors.accentForeground, fontWeight: "600" }}>
+            {checking ? t("statusChecking") : t("retry")}
+          </Text>
+        </Pressable>
       </View>
     );
   }
@@ -130,7 +186,7 @@ export function BrowserScreen({ theme, layout, params, onTitleChange }: BrowserS
         onBack={(controlled) => { setActive(controlled ? spaceId : null); setSpaceId(null); setInitialMode(null); }} />
     );
   }
-  if (!summary) { return <Loading />; }
+  if (!summary || !summary.available) { return <Loading />; }
   const spaces = summary.spaces.length ? summary.spaces : summary.waitingSpaces.map((space) => ({
     ...space, ownership: "agentDelegatedToUser" as const,
   }));
@@ -166,6 +222,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   const sendInput = useRpc(egoInputRpc);
   const emulate = useRpc(egoEmulationRpc);
   const inspectForm = useRpc(egoFormInspectRpc);
+  const refreshCaptcha = useRpc(egoFormRefreshCaptchaRpc);
   const submitForm = useRpc(egoFormSubmitRpc);
   const keyboard = useKeyboardInset();
 
@@ -297,7 +354,9 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
         setFocus(null);
         setFocusResetSeq((value) => value + 1);
         setPage(null);
-        setHybridState(INITIAL_HYBRID_STATE);
+        setHybridState(
+          createInitialHybridState(hybridStateRef.current.preferredMode === "liveScreen" ? "liveScreen" : null),
+        );
         setUpdatedNoticeSignature(null);
         setTarget(next);
       }
@@ -306,6 +365,9 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
 
   async function handleInput(event: EgoInputEvent) {
     if (!controlled || !targetId) { return false; }
+    if (activeMode === "liveScreen" && DIRECT_LIVE_SCREEN_INPUT_KINDS.has(event.kind)) {
+      setHybridState((prev) => markLiveScreenInteracted(prev));
+    }
     const isTap = event.kind === "tap" || event.kind === "doubleTap";
     const tracksFocus = isTap || (event.kind === "keyPress" && event.key === "Tab");
     if (isTap) { setFocusResetSeq((value) => value + 1); }
@@ -374,6 +436,28 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
         : previous));
       setHybridState(reconciled.nextHybridState);
       setUpdatedNoticeSignature(reconciled.updatedNoticeSignature);
+    }
+    return result;
+  }
+
+  async function handleRefreshCaptcha(): Promise<QuickFillRefreshResult> {
+    const submittedTargetId = targetId;
+    const signature = currentForm?.signature ?? "";
+    if (!controlled || !submittedTargetId || !signature) {
+      return { ok: false, form: null, reason: "control lease required" };
+    }
+    const result = await refreshCaptcha({ spaceId, targetId: submittedTargetId, signature, mode: "controlled" });
+    if (activeTargetRef.current !== submittedTargetId) {
+      return { ok: false, form: null, reason: "stale_target" };
+    }
+    if (result.ok || result.reason === "form_changed") {
+      setPage((previous) => (previous
+        ? { ...previous, form: result.form, url: result.url || previous.url }
+        : previous));
+      setHybridState((previous) => reconcileHybridForm(previous, result.form).state);
+      if (result.reason === "form_changed") {
+        setUpdatedNoticeSignature(isQuickFillAvailable(result.form) ? result.form.signature : null);
+      }
     }
     return result;
   }
@@ -451,7 +535,8 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
               title={page?.title ?? ""} form={currentForm} disabled={busy || !controlled || !targetId}
               initialNotice={updatedNoticeSignature === currentForm.signature ? t("formUpdated") : null}
               onClearNotice={() => setUpdatedNoticeSignature(null)}
-              onSubmit={handleFormSubmit} onSwitchToLiveScreen={() => handleModeChange("liveScreen")} />
+              onSubmit={handleFormSubmit} onRefreshCaptcha={handleRefreshCaptcha}
+              onSwitchToLiveScreen={() => handleModeChange("liveScreen")} />
           </View>
         )}
       </View>

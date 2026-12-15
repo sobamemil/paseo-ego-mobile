@@ -13,10 +13,21 @@ export const pageFormCore = String.raw`
   const OTP_HINT_RE = /otp|totp|2fa|mfa|verification|passcode|인증코드|인증번호|보안코드|確認コード|認証コード|ワンタイム|验证码|驗證碼|动态码|動態碼|best[aä]tigungscode|code\s*de\s*v[eé]rification|c[oó]digo\s*de\s*verificaci[oó]n|c[oó]digo\s*de\s*verifica[cç][aã]o/i;
   const EMAIL_HINT_RE = /e-?mail|이메일|メール|邮箱|郵箱|电邮|電郵|correo|courriel/i;
   const USERNAME_HINT_RE = /user|login|account|acct|아이디|계정|ユーザー|ユーザ|アカウント|用户名|用戶名|账号|帳號|benutzer|utilisateur|usuario|usu[aá]rio/i;
-  const OAUTH_VERB_RE = /(?:continue|sign\s*in|log\s*in|login|signin)\s+(?:with|using)\b|\b(?:sso|passkey|single\s+sign[\s_-]?on)\b|소셜\s*로그인|패스키|(?:구글|카카오|네이버|애플)(?:로|으로)\s*(?:로그인|계속|시작)|(?:google|apple|github|kakao|naver)\s*간편\s*로그인|(?:google|apple|github|microsoft|line|yahoo)\s*で(?:ログイン|サインイン|続行)|使用\s*(?:google|apple|github|wechat|weixin|qq|微信)\s*(?:登录|登入|继续|繼續)|mit\s+(?:google|apple|github|microsoft)\s+anmelden|continuer\s+avec|se\s+connecter\s+avec|iniciar\s+sesi[oó]n\s+con|continuar\s+con|entrar\s+com/i;
+  const OAUTH_VERB_RE = /(?:continue|sign\s*in|log\s*in|login|signin)\s+(?:with|using|via)\b|\b(?:sso|passkey|single\s+sign[\s_-]?on)\b|소셜\s*로그인|패스키|(?:구글|카카오|네이버|애플)(?:로|으로)?\s*(?:로그인|계속|시작)|(?:google|apple|github|kakao|naver|microsoft)\s*(?:간편\s*)?(?:로그인|계속|시작)|(?:google|apple|github|microsoft|line|yahoo)\s*で(?:ログイン|サインイン|続行)|使用\s*(?:google|apple|github|wechat|weixin|qq|微信)\s*(?:登录|登入|继续|繼續)|mit\s+(?:google|apple|github|microsoft)\s+anmelden|continuer\s+avec|se\s+connecter\s+avec|iniciar\s+sesi[oó]n\s+con|continuar\s+con|entrar\s+com/i;
   const CAPTCHA_HINT_RE = /captcha|turnstile|recaptcha|hcaptcha/i;
+  const INTERACTIVE_CAPTCHA_RE = /recaptcha|hcaptcha|turnstile|arkose|funcaptcha|geetest|cf-challenge|g-recaptcha/i;
+  const CAPTCHA_IFRAME_HOST_RE = /challenges\.cloudflare\.com|arkoselabs/i;
+  const CAPTCHA_FIELD_HINT_RE = /captcha|seccode|img[_-]?code|pic[_-]?code|vcode|보안\s*문자|자동\s*입력\s*방지|캡차|인증\s*문자|画像認証|图形验证码|圖形驗證碼/i;
+  const CAPTCHA_IMAGE_HINT_RE = /captcha|seccode|vcode|verify[_-]?(?:img|pic|code)|check[_-]?code|security[_-]?code|보안\s*문자|자동\s*입력\s*방지|캡차|인증\s*문자|画像認証|图形验证码|圖形驗證碼/i;
+  const CAPTCHA_REFRESH_RE = /refresh|reload|renew|change[_-]?captcha|new[_-]?(?:code|image|captcha)|새로\s*고침|다시\s*받기|다른\s*(?:그림|이미지|문자)|(?:이미지|그림|문자|코드|캡차)\s*변경|画像(?:を)?更新|更新画像|刷新|换一张/i;
   const TOGGLE_BUTTON_RE = /show|hide|toggle|reveal|clear|비밀번호\s*보기|가리기|パスワードを?(?:表示|非表示)|显示密码|隐藏密码|顯示密碼|隱藏密碼|passwort\s*(?:anzeigen|verbergen)|afficher\s*(?:le\s*)?mot\s*de\s*passe|masquer|mostrar\s*contrase[nñ]a|ocultar|mostrar\s*senha/i;
   const SUBMIT_BUTTON_RE = /sign\s*in|log\s*in|login|signin|continue|next|submit|verify|confirm|로그인|다음|계속|확인|인증|ログイン|サインイン|次へ|認証|確認|登录|登入|下一步|验证|驗證|确认|確認|anmelden|weiter|connexion|suivant|iniciar\s*sesi[oó]n|siguiente|entrar|continuar|avan[cç]ar/i;
+  const NON_SUBMIT_ACTION_RE = /\b(?:forgot|reset|cancel|back|close|help|support|privacy|terms)\b|비밀번호\s*찾기|아이디\s*찾기|취소|뒤로|닫기|도움말/i;
+  const LOGOUT_ACTION_RE = /\b(?:log[\s_-]?out|sign[\s_-]?out|disconnect|leave)\b|로그아웃|ログアウト|退出登录|登出|abmelden|d[eé]connexion|cerrar\s*sesi[oó]n|sair/i;
+  const SAFE_JS_HREF_RE = /^(?:#|javascript:)/i;
+  const CHROME_LANDMARK_TAGS = new Set(["NAV", "HEADER", "FOOTER", "ASIDE"]);
+  const CHROME_LANDMARK_ROLES = new Set(["navigation", "banner", "contentinfo", "complementary"]);
+  const BUTTON_CLASS_RE = /(?:^|[\s_-])(?:btn|button|submit)(?:$|[\s_-])/i;
   const NUMERIC_PATTERN_RE = /^(?:\^)?(?:\[0-9\]|\\d)(?:\{[0-9,]+\}|[*+])?(?:\$)?$/;
   const MAX_FIELDS = 6;
   const MAX_LABEL_CHARS = 48;
@@ -96,12 +107,23 @@ export const pageFormCore = String.raw`
     }
   }
 
-  function isDeepActiveElement(target) {
+  function getDeepActiveElement() {
     let active = typeof document !== "undefined" ? document.activeElement : null;
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
       active = active.shadowRoot.activeElement;
     }
-    return active === target;
+    return active;
+  }
+
+  function isDeepActiveElement(target) {
+    return getDeepActiveElement() === target;
+  }
+
+  function getParentAcrossShadow(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    if (node.parentNode && node.parentNode.host) return node.parentNode.host;
+    return null;
   }
 
   function elementText(element) {
@@ -112,14 +134,363 @@ export const pageFormCore = String.raw`
     return String(text || "").replace(/\s+/g, " ").trim();
   }
 
-  function readSubmitButtonText(element) {
+  function isDisabledControl(element) {
+    return Boolean(element && (element.disabled || readAttr(element, "aria-disabled").toLowerCase() === "true"));
+  }
+
+  function hasExplicitClickHandler(element) {
+    return Boolean(element && (readAttr(element, "onclick").trim() || typeof element.onclick === "function"));
+  }
+
+  function isSafeJsAnchor(element) {
+    if (!element) return false;
+    const target = readAttr(element, "target").trim().toLowerCase();
+    if (target && target !== "_self") return false;
+    const href = readAttr(element, "href").trim();
+    if (href && !SAFE_JS_HREF_RE.test(href)) return false;
+    return true;
+  }
+
+  function isInsideUnsafeAnchor(element) {
+    let cur = element;
+    while (cur) {
+      const tag = String(cur.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML") return false;
+      if (tag === "A" && !isSafeJsAnchor(cur)) return true;
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function isInsideChromeLandmark(element, stopAt) {
+    let cur = element;
+    while (cur) {
+      if (stopAt && cur === stopAt) return false;
+      const tag = String(cur.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML") return false;
+      if (CHROME_LANDMARK_TAGS.has(tag)) return true;
+      const role = readAttr(cur, "role").trim().toLowerCase();
+      if (role && CHROME_LANDMARK_ROLES.has(role)) return true;
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function hasUnsafeFormActionOrTarget(element) {
+    if (!element) return false;
+    const formTarget = readAttr(element, "formtarget").trim().toLowerCase();
+    if (formTarget && formTarget !== "_self") return true;
+    const formAction = readAttr(element, "formaction").trim();
+    if (formAction) {
+      if (typeof location === "undefined" || !location || !location.href || !location.origin || location.origin === "null") {
+        return true;
+      }
+      try {
+        const resolved = new URL(formAction, location.href);
+        if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return true;
+        if (resolved.origin !== location.origin) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasInteractiveDescendant(element) {
+    if (!element) return false;
+    const stack = [];
+    if (element.children) {
+      for (let i = 0; i < element.children.length; i += 1) stack.push(element.children[i]);
+    }
+    if (element.shadowRoot && element.shadowRoot.children) {
+      for (let i = 0; i < element.shadowRoot.children.length; i += 1) stack.push(element.shadowRoot.children[i]);
+    }
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || isSubtreeSkipped(node)) continue;
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "FORM" || tag === "A") {
+        return true;
+      }
+      if (node.children) {
+        for (let i = 0; i < node.children.length; i += 1) stack.push(node.children[i]);
+      }
+      if (node.shadowRoot && node.shadowRoot.children) {
+        for (let i = 0; i < node.shadowRoot.children.length; i += 1) stack.push(node.shadowRoot.children[i]);
+      }
+    }
+    return false;
+  }
+
+  function isDescendantOf(node, ancestor) {
+    let cur = node ? node.parentElement : null;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function readRawSubmitButtonText(element) {
     const tag = String(element.tagName || "").toUpperCase();
     if (tag === "INPUT") {
       const caption = readAttr(element, "value") || (typeof element.value === "string" ? element.value : "");
-      return truncateCodePoints(caption, MAX_SUBMIT_CHARS);
+      return String(caption || "").replace(/\s+/g, " ").trim();
     }
-    const label = elementText(element) || readAttr(element, "aria-label");
-    return truncateCodePoints(label, MAX_SUBMIT_CHARS);
+    const label = elementText(element) || readAttr(element, "aria-label") || readAttr(element, "title");
+    return String(label || "").replace(/\s+/g, " ").trim();
+  }
+
+  function readSubmitButtonText(element) {
+    return truncateCodePoints(readRawSubmitButtonText(element), MAX_SUBMIT_CHARS);
+  }
+
+  function readAllActionText(element) {
+    return [
+      readRawSubmitButtonText(element),
+      readAttr(element, "aria-label"),
+      readAttr(element, "title"),
+      readAttr(element, "alt"),
+    ].join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function classifyCustomSubmitPriority(element, owningForm) {
+    if (!element || isDisabledControl(element) || isElementHidden(element)) return 0;
+    if (isInsideChromeLandmark(element, owningForm) || isInsideUnsafeAnchor(element)) return 0;
+    if (hasUnsafeFormActionOrTarget(element)) return 0;
+    const tag = String(element.tagName || "").toUpperCase();
+    const role = readAttr(element, "role").toLowerCase();
+    const inputType = tag === "INPUT" ? String(element.type || readAttr(element, "type") || "text").toLowerCase() : "";
+    let priority = 0;
+    if (tag === "A") {
+      if (isSafeJsAnchor(element) && (hasExplicitClickHandler(element) || role === "button")) {
+        priority = 2;
+      }
+    } else if (tag === "INPUT" && inputType === "button") {
+      priority = 2;
+    } else if (role === "button" && tag !== "BUTTON") {
+      priority = 2;
+    } else if (tag === "DIV" || tag === "SPAN") {
+      if (hasExplicitClickHandler(element)) {
+        priority = 2;
+      } else if (BUTTON_CLASS_RE.test(typeof element.className === "string" ? element.className : "")) {
+        priority = 1;
+      }
+    }
+    if (priority === 0) return 0;
+    if (hasInteractiveDescendant(element)) return 0;
+    const rawText = readRawSubmitButtonText(element);
+    if (!rawText || [...rawText].length > MAX_SUBMIT_CHARS) return 0;
+    if (!SUBMIT_BUTTON_RE.test(rawText)) return 0;
+    const allActionText = readAllActionText(element);
+    if (
+      OAUTH_VERB_RE.test(allActionText)
+      || SIGNUP_HINT_RE.test(allActionText)
+      || NON_SUBMIT_ACTION_RE.test(allActionText)
+      || LOGOUT_ACTION_RE.test(allActionText)
+      || TOGGLE_BUTTON_RE.test(allActionText)
+    ) {
+      return 0;
+    }
+    return priority;
+  }
+
+  function readImageSrcPath(element) {
+    const raw = readAttr(element, "src") || (typeof element.src === "string" ? element.src : "");
+    if (!raw || raw.startsWith("data:")) return "";
+    const noHash = raw.split("#")[0];
+    return noHash.split("?")[0];
+  }
+
+  function readCaptchaImageBox(element) {
+    if (!element || typeof element.getBoundingClientRect !== "function") return null;
+    try {
+      const rect = element.getBoundingClientRect();
+      if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
+      if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return null;
+      if (rect.width < 32 || rect.width > 600 || rect.height < 16 || rect.height > 240) return null;
+      const scrollX = typeof window !== "undefined" && Number.isFinite(window.scrollX) ? window.scrollX : 0;
+      const scrollY = typeof window !== "undefined" && Number.isFinite(window.scrollY) ? window.scrollY : 0;
+      const absX = rect.left + scrollX;
+      const absY = rect.top + scrollY;
+      if (absX < -16 || absY < -16) return null;
+      const docEl = typeof document !== "undefined" ? document.documentElement : null;
+      const docWidth = docEl && Number.isFinite(docEl.scrollWidth) ? docEl.scrollWidth : 0;
+      const docHeight = docEl && Number.isFinite(docEl.scrollHeight) ? docEl.scrollHeight : 0;
+      const maxX = Math.min(16384, Math.max(4096, docWidth));
+      const maxY = Math.min(32768, Math.max(16384, docHeight));
+      if (absX >= maxX || absY >= maxY) return null;
+      const visibleWidth = rect.width - Math.max(0, -absX);
+      const visibleHeight = rect.height - Math.max(0, -absY);
+      if (visibleWidth < 32 || visibleHeight < 16) return null;
+      return {
+        x: Math.max(0, Math.floor(absX)),
+        y: Math.max(0, Math.floor(absY)),
+        width: Math.min(600, Math.max(32, Math.ceil(visibleWidth))),
+        height: Math.min(240, Math.max(16, Math.ceil(visibleHeight))),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function readCaptchaElementHint(element) {
+    return [
+      String(element.id || ""),
+      typeof element.className === "string" ? element.className : "",
+      readAttr(element, "alt"),
+      readAttr(element, "title"),
+      readAttr(element, "aria-label"),
+      readImageSrcPath(element),
+    ].join(" ");
+  }
+
+  function isCaptchaImageElement(element, includeLoading) {
+    if (!element || isElementHidden(element)) return false;
+    const tag = String(element.tagName || "").toUpperCase();
+    if (tag !== "IMG" && tag !== "CANVAS") return false;
+    if (tag === "IMG" && !includeLoading) {
+      if (element.complete === false) return false;
+      if (typeof element.naturalWidth === "number" && element.naturalWidth === 0) return false;
+    }
+    const box = readCaptchaImageBox(element);
+    if (!box) return false;
+    const ownHint = readCaptchaElementHint(element);
+    if (CAPTCHA_REFRESH_RE.test(ownHint) && (box.width < 48 || box.height < 48)) return false;
+    const parent = element.parentElement;
+    const parentHint = parent
+      ? [String(parent.id || ""), typeof parent.className === "string" ? parent.className : ""].join(" ")
+      : "";
+    return CAPTCHA_IMAGE_HINT_RE.test(ownHint + " " + parentHint);
+  }
+
+  function isBlockedRefreshAction(labelText) {
+    return Boolean(labelText) && (
+      SUBMIT_BUTTON_RE.test(labelText)
+      || OAUTH_VERB_RE.test(labelText)
+      || TOGGLE_BUTTON_RE.test(labelText)
+      || NON_SUBMIT_ACTION_RE.test(labelText)
+      || SIGNUP_HINT_RE.test(labelText)
+      || LOGOUT_ACTION_RE.test(labelText)
+    );
+  }
+
+  function isCaptchaRefreshCandidate(element, owningForm) {
+    if (!element || isDisabledControl(element) || isElementHidden(element)) return false;
+    if (isInsideChromeLandmark(element, owningForm) || isInsideUnsafeAnchor(element)) return false;
+    if (hasUnsafeFormActionOrTarget(element)) return false;
+    const tag = String(element.tagName || "").toUpperCase();
+    const role = readAttr(element, "role").toLowerCase();
+    if (tag === "INPUT") {
+      const inputType = String(element.type || readAttr(element, "type") || "text").toLowerCase();
+      if (inputType !== "button") return false;
+    } else if (tag === "BUTTON") {
+      const btnType = readAttr(element, "type").toLowerCase();
+      if (btnType === "submit" || btnType === "reset") return false;
+      if (!btnType && (owningForm || readAttr(element, "form"))) return false;
+    } else if (tag === "A") {
+      if (!isSafeJsAnchor(element) || (!hasExplicitClickHandler(element) && role !== "button")) return false;
+    } else if (tag !== "DIV" && tag !== "SPAN" && tag !== "IMG") {
+      return false;
+    }
+    const clickable = tag === "BUTTON" || tag === "A" || tag === "INPUT"
+      || role === "button" || hasExplicitClickHandler(element);
+    if (!clickable || hasInteractiveDescendant(element)) return false;
+    const rawText = readRawSubmitButtonText(element);
+    if (rawText && [...rawText].length > MAX_SUBMIT_CHARS) return false;
+    const labelText = readAllActionText(element);
+    if (isBlockedRefreshAction(labelText)) return false;
+    const hint = [
+      String(element.id || ""),
+      typeof element.className === "string" ? element.className : "",
+      readAttr(element, "title"),
+      readAttr(element, "aria-label"),
+      readAttr(element, "alt"),
+      readAttr(element, "onclick"),
+      rawText,
+    ].join(" ");
+    return CAPTCHA_REFRESH_RE.test(hint);
+  }
+
+  function sharesNearbyContainer(elA, elB, maxHops) {
+    if (!elA || !elB) return false;
+    const ancestors = new Set();
+    let curA = elA.parentElement;
+    for (let depth = 0; curA && depth < maxHops; depth += 1) {
+      const tag = String(curA.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML") break;
+      ancestors.add(curA);
+      curA = curA.parentElement;
+    }
+    let curB = elB.parentElement;
+    for (let depth = 0; curB && depth < maxHops; depth += 1) {
+      if (ancestors.has(curB)) return true;
+      const tag = String(curB.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML") break;
+      curB = curB.parentElement;
+    }
+    return false;
+  }
+
+  function hasExplicitCaptchaRefreshHint(el) {
+    const hint = [
+      String(el.id || ""),
+      typeof el.className === "string" ? el.className : "",
+      readAttr(el, "onclick"),
+      readAttr(el, "aria-label"),
+      readAttr(el, "title"),
+    ].join(" ");
+    return CAPTCHA_HINT_RE.test(hint);
+  }
+
+  function pickCaptchaRefreshControl(group, captchaEl) {
+    if (group.captchaRefreshControls && group.captchaRefreshControls.length > 0) {
+      const all = group.captchaRefreshControls;
+      const explicitPool = all.filter((el) => (
+        hasExplicitCaptchaRefreshHint(el)
+        && (Boolean(group.formEl) || sharesNearbyContainer(el, captchaEl, 3))
+      ));
+      if (explicitPool.length > 0) {
+        const explicitLeaf = explicitPool.find(
+          (el) => !explicitPool.some((other) => other !== el && isDescendantOf(other, el)),
+        );
+        if (explicitLeaf) return explicitLeaf;
+      }
+      const leaves = all.filter(
+        (el) => !all.some((other) => other !== el && isDescendantOf(other, el)),
+      );
+      const nearby = leaves.find((el) => sharesNearbyContainer(el, captchaEl, 2));
+      if (nearby) return nearby;
+    }
+    if (
+      !isDisabledControl(captchaEl)
+      && !isInsideChromeLandmark(captchaEl, group.formEl)
+      && !isInsideUnsafeAnchor(captchaEl)
+      && (hasExplicitClickHandler(captchaEl) || readAttr(captchaEl, "role").toLowerCase() === "button")
+    ) {
+      return captchaEl;
+    }
+    const parent = captchaEl.parentElement;
+    if (
+      parent
+      && !isDisabledControl(parent)
+      && !isElementHidden(parent)
+      && !isInsideChromeLandmark(parent, group.formEl)
+      && !isInsideUnsafeAnchor(parent)
+      && !hasUnsafeFormActionOrTarget(parent)
+      && !isBlockedRefreshAction(readAllActionText(parent))
+    ) {
+      const parentTag = String(parent.tagName || "").toUpperCase();
+      if (parentTag === "BUTTON") {
+        const btnType = readAttr(parent, "type").toLowerCase();
+        if (btnType === "button" || (!btnType && !findOwningForm(parent) && !readAttr(parent, "form"))) {
+          return parent;
+        }
+      } else if (parentTag === "A" && isSafeJsAnchor(parent) && hasExplicitClickHandler(parent)) {
+        return parent;
+      }
+    }
+    return null;
   }
 
   function extractHeading(formElement) {
@@ -196,6 +567,7 @@ export const pageFormCore = String.raw`
     const id = String(element.id || "").toLowerCase();
     const hint = [name, id, label, placeholder || ""].join(" ");
     if (type === "password" || ac.includes("password")) return "password";
+    if (CAPTCHA_FIELD_HINT_RE.test(hint)) return "captcha";
     if (ac === "one-time-code" || OTP_HINT_RE.test(hint)) return "otp";
     if (type === "search") return "text";
     if (type === "email" || ac === "email") return "email";
@@ -230,18 +602,27 @@ export const pageFormCore = String.raw`
     return "f1:" + h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
   }
 
-  function selectPrimaryForm() {
+  function selectPrimaryForm(options) {
+    const includeLoadingCaptcha = Boolean(options && options.includeLoadingCaptcha);
     const labelsByFor = new Map();
     const groups = new Map();
     const groupOrder = [];
-    let hasOAuthOrCaptcha = false;
-    let hasCaptchaChallenge = false;
+    let hasOAuth = false;
+    let hasInteractiveCaptcha = false;
+    let hasGenericCaptchaWidget = false;
 
     function ensureGroup(formElement) {
       const key = formElement || "__detached__";
       let group = groups.get(key);
       if (!group) {
-        group = { formEl: formElement || null, inputs: [], buttons: [] };
+        group = {
+          formEl: formElement || null,
+          inputs: [],
+          buttons: [],
+          customButtons: [],
+          captchaImages: [],
+          captchaRefreshControls: [],
+        };
         groups.set(key, group);
         groupOrder.push(group);
       }
@@ -260,25 +641,41 @@ export const pageFormCore = String.raw`
         if (isSubtreeSkipped(el)) continue;
         const tag = String(el.tagName || "").toUpperCase();
 
-        if (!hasCaptchaChallenge) {
+        if (!hasInteractiveCaptcha) {
           if (tag === "IFRAME") {
-            const iframeHint = [readAttr(el, "src"), readAttr(el, "title"), readAttr(el, "name")].join(" ");
-            if (CAPTCHA_HINT_RE.test(iframeHint) && !isElementHidden(el)) {
-              hasOAuthOrCaptcha = true;
-              hasCaptchaChallenge = true;
+            const iframeHint = [
+              readAttr(el, "src"),
+              readAttr(el, "title"),
+              readAttr(el, "name"),
+              String(el.id || ""),
+              typeof el.className === "string" ? el.className : "",
+            ].join(" ");
+            if (
+              (CAPTCHA_HINT_RE.test(iframeHint) || INTERACTIVE_CAPTCHA_RE.test(iframeHint) || CAPTCHA_IFRAME_HOST_RE.test(iframeHint))
+              && !isElementHidden(el)
+            ) {
+              hasInteractiveCaptcha = true;
             }
           } else {
             const captchaHint = [String(el.id || ""), typeof el.className === "string" ? el.className : ""].join(" ");
-            if (readAttr(el, "data-sitekey") || CAPTCHA_HINT_RE.test(captchaHint)) {
+            if (readAttr(el, "data-sitekey") || INTERACTIVE_CAPTCHA_RE.test(captchaHint)) {
               if (!isElementHidden(el)) {
-                hasOAuthOrCaptcha = true;
-                hasCaptchaChallenge = true;
+                hasInteractiveCaptcha = true;
               }
+            } else if (!hasGenericCaptchaWidget && CAPTCHA_HINT_RE.test(captchaHint) && !isElementHidden(el)) {
+              hasGenericCaptchaWidget = true;
             }
           }
         }
 
-        if (tag === "LABEL") {
+        if (tag === "IMG" || tag === "CANVAS") {
+          const ownerForm = findOwningForm(el);
+          if (isCaptchaImageElement(el, includeLoadingCaptcha)) {
+            ensureGroup(ownerForm).captchaImages.push(el);
+          } else if (tag === "IMG" && isCaptchaRefreshCandidate(el, ownerForm)) {
+            ensureGroup(ownerForm).captchaRefreshControls.push(el);
+          }
+        } else if (tag === "LABEL") {
           const forId = String(el.htmlFor || readAttr(el, "for") || "").trim();
           if (forId && !labelsByFor.has(forId)) {
             const text = elementText(el);
@@ -287,20 +684,42 @@ export const pageFormCore = String.raw`
         } else if (tag === "INPUT") {
           const inputType = String(el.type || readAttr(el, "type") || "text").toLowerCase();
           if (inputType === "submit") {
-            if (!el.disabled && !isElementHidden(el)) {
+            if (!isDisabledControl(el) && !isElementHidden(el)) {
               ensureGroup(findOwningForm(el)).buttons.push(el);
+            }
+          } else if (inputType === "button") {
+            const ownerForm = findOwningForm(el);
+            if (isCaptchaRefreshCandidate(el, ownerForm)) {
+              ensureGroup(ownerForm).captchaRefreshControls.push(el);
+            } else {
+              const customPriority = classifyCustomSubmitPriority(el, ownerForm);
+              if (customPriority > 0) {
+                ensureGroup(ownerForm).customButtons.push({ el, priority: customPriority });
+              }
             }
           } else if (!EXCLUDED_INPUT_TYPES.has(inputType) && !el.disabled && !el.readOnly && !isElementHidden(el)) {
             ensureGroup(findOwningForm(el)).inputs.push(el);
           }
-        } else if (tag === "BUTTON" || readAttr(el, "role") === "button" || tag === "A") {
+        } else if (tag === "BUTTON" || readAttr(el, "role").toLowerCase() === "button" || tag === "A" || tag === "DIV" || tag === "SPAN") {
           if (!isElementHidden(el)) {
-            const actionText = elementText(el) || readAttr(el, "aria-label");
-            if (!hasOAuthOrCaptcha && actionText && OAUTH_VERB_RE.test(actionText)) {
-              hasOAuthOrCaptcha = true;
+            const role = readAttr(el, "role").toLowerCase();
+            const isActionCandidate = tag === "BUTTON" || role === "button" || tag === "A" || hasExplicitClickHandler(el);
+            if (isActionCandidate) {
+              const actionText = elementText(el) || readAttr(el, "aria-label");
+              if (!hasOAuth && actionText && [...actionText].length <= 80 && OAUTH_VERB_RE.test(actionText)) {
+                hasOAuth = true;
+              }
             }
-            if (tag === "BUTTON" && !el.disabled) {
-              ensureGroup(findOwningForm(el)).buttons.push(el);
+            const ownerForm = findOwningForm(el);
+            if (isCaptchaRefreshCandidate(el, ownerForm)) {
+              ensureGroup(ownerForm).captchaRefreshControls.push(el);
+            } else if (tag === "BUTTON" && !isDisabledControl(el)) {
+              ensureGroup(ownerForm).buttons.push(el);
+            } else if (tag !== "BUTTON") {
+              const customPriority = classifyCustomSubmitPriority(el, ownerForm);
+              if (customPriority > 0) {
+                ensureGroup(ownerForm).customButtons.push({ el, priority: customPriority });
+              }
             }
           }
         }
@@ -314,27 +733,50 @@ export const pageFormCore = String.raw`
 
     function pickSubmitButton(group) {
       const explicitSubmits = [];
+      const signupExplicitSubmits = [];
       const fallbackButtons = [];
       for (const btn of group.buttons) {
+        if (isInsideChromeLandmark(btn, group.formEl) || isInsideUnsafeAnchor(btn)) continue;
+        if (hasUnsafeFormActionOrTarget(btn)) continue;
         const tag = String(btn.tagName || "").toUpperCase();
         const typeAttr = readAttr(btn, "type").toLowerCase();
-        const text = readSubmitButtonText(btn);
-        if (text && OAUTH_VERB_RE.test(text)) continue;
-        if (text && TOGGLE_BUTTON_RE.test(text) && !SUBMIT_BUTTON_RE.test(text)) continue;
+        const allActionText = readAllActionText(btn);
+        if (allActionText && OAUTH_VERB_RE.test(allActionText)) continue;
+        if (allActionText && LOGOUT_ACTION_RE.test(allActionText)) continue;
+        if (allActionText && NON_SUBMIT_ACTION_RE.test(allActionText)) continue;
+        if (allActionText && TOGGLE_BUTTON_RE.test(allActionText) && !SUBMIT_BUTTON_RE.test(readRawSubmitButtonText(btn))) continue;
         if (tag === "INPUT" && typeAttr === "submit") {
-          explicitSubmits.push(btn);
+          if (allActionText && SIGNUP_HINT_RE.test(allActionText)) signupExplicitSubmits.push(btn);
+          else explicitSubmits.push(btn);
         } else if (tag === "BUTTON" && (typeAttr === "submit" || (!typeAttr && group.formEl))) {
-          explicitSubmits.push(btn);
+          if (allActionText && SIGNUP_HINT_RE.test(allActionText)) signupExplicitSubmits.push(btn);
+          else explicitSubmits.push(btn);
         } else if (tag === "BUTTON" && typeAttr !== "reset") {
+          if (allActionText && SIGNUP_HINT_RE.test(allActionText)) continue;
           fallbackButtons.push(btn);
         }
       }
-      const labeledSubmit = explicitSubmits.find((btn) => SUBMIT_BUTTON_RE.test(readSubmitButtonText(btn)))
-        || explicitSubmits.find((btn) => Boolean(readSubmitButtonText(btn)))
+      const labeledSubmit = explicitSubmits.find((btn) => SUBMIT_BUTTON_RE.test(readRawSubmitButtonText(btn)))
+        || explicitSubmits.find((btn) => Boolean(readRawSubmitButtonText(btn)))
         || explicitSubmits[0];
       if (labeledSubmit) return labeledSubmit;
-      const hinted = fallbackButtons.find((btn) => SUBMIT_BUTTON_RE.test(readSubmitButtonText(btn)));
+      const hinted = fallbackButtons.find((btn) => SUBMIT_BUTTON_RE.test(readRawSubmitButtonText(btn)));
       if (hinted) return hinted;
+      if (group.customButtons && group.customButtons.length > 0) {
+        const lastInput = group.inputs[group.inputs.length - 1] || null;
+        const leafCustom = group.customButtons.filter(
+          (candidate) => !group.customButtons.some(
+            (other) => other.el !== candidate.el && other.priority >= candidate.priority && isDescendantOf(other.el, candidate.el),
+          ),
+        );
+        const explicitCustom = leafCustom.find((candidate) => candidate.priority >= 2);
+        if (explicitCustom) return explicitCustom.el;
+        const classCustom = leafCustom.find((candidate) => (
+          candidate.priority >= 1 && (Boolean(group.formEl) || (lastInput && sharesNearbyContainer(candidate.el, lastInput, 3)))
+        ));
+        if (classCustom) return classCustom.el;
+      }
+      if (signupExplicitSubmits.length > 0) return signupExplicitSubmits[0];
       if (group.formEl && fallbackButtons.length === 1) return fallbackButtons[0];
       return null;
     }
@@ -377,10 +819,63 @@ export const pageFormCore = String.raw`
       const hasPassword = fields.some((f) => f.kind === "password");
       const hasOtp = fields.some((f) => f.kind === "otp");
       const hasIdentity = fields.some((f) => f.kind === "username" || f.kind === "email");
+      let captchaEl = null;
+      let captchaRefreshEl = null;
+      let captchaBox = null;
+      if (!hasInteractiveCaptcha && group.captchaImages.length > 0) {
+        const pickedImage = group.captchaImages.find((img) => {
+          const b = readCaptchaImageBox(img);
+          return Boolean(b && b.width >= 48);
+        }) || group.captchaImages[0];
+        let captchaFieldIndex = fields.findIndex((f) => f.kind === "captcha");
+        if (captchaFieldIndex < 0 && (hasPassword || hasIdentity)) {
+          captchaFieldIndex = fields.findIndex((f, idx) => (
+            (f.kind === "text" || (f.kind === "otp" && f.autocomplete !== "one-time-code"))
+            && sharesNearbyContainer(chosenInputs[idx], pickedImage, 2)
+          ));
+          if (captchaFieldIndex >= 0) {
+            fields[captchaFieldIndex].kind = "captcha";
+            if (!fields[captchaFieldIndex].label) {
+              fields[captchaFieldIndex].fallbackKind = "captcha";
+            }
+            delete fields[captchaFieldIndex].inputMode;
+          }
+        }
+        if (captchaFieldIndex >= 0) {
+          const box = readCaptchaImageBox(pickedImage);
+          if (box) {
+            captchaEl = pickedImage;
+            captchaRefreshEl = pickCaptchaRefreshControl(group, pickedImage);
+            captchaBox = {
+              x: box.x,
+              y: box.y,
+              width: box.width,
+              height: box.height,
+              fieldId: fields[captchaFieldIndex].id,
+              canRefresh: Boolean(captchaRefreshEl),
+            };
+          }
+        }
+      }
+      const hasCaptchaField = fields.some((f) => f.kind === "captcha");
       const formAction = group.formEl ? readAttr(group.formEl, "action") : "";
       const formId = group.formEl ? String(group.formEl.id || "") : "";
       const contextText = [pathname, pageTitle, heading, submitLabel || "", formAction, formId].join(" ");
-      const isAuthForm = hasPassword || hasOtp || (hasIdentity && LOGIN_HINT_RE.test(contextText));
+      const isAuthForm = hasPassword
+        || hasOtp
+        || (hasIdentity && LOGIN_HINT_RE.test(contextText))
+        || (hasCaptchaField && (fields.length === 1 || LOGIN_HINT_RE.test(contextText)));
+      if (!isAuthForm) {
+        captchaEl = null;
+        captchaRefreshEl = null;
+        captchaBox = null;
+      }
+      const hasInlineImageCaptcha = Boolean(isAuthForm && captchaBox);
+      const hasUncapturedCaptcha = hasInteractiveCaptcha
+        || (hasGenericCaptchaWidget && !hasInlineImageCaptcha)
+        || (hasCaptchaField && !hasInlineImageCaptcha);
+      const hasOAuthOrCaptcha = hasOAuth || hasUncapturedCaptcha;
+      const requiresLiveScreen = hasUncapturedCaptcha;
 
       const ownSignal = [heading, submitLabel || ""].join(" ");
       const isSignup = SIGNUP_HINT_RE.test(ownSignal);
@@ -399,37 +894,52 @@ export const pageFormCore = String.raw`
         ...fields.map((f) => f.kind + ":" + (f.label || f.fallbackKind || f.kind).toLowerCase()),
       ].join("\n");
 
+      const snapshot = {
+        signature: hashSignature(sigInput),
+        isAuthForm,
+        fields,
+        submitLabel,
+        hasOAuthOrCaptcha,
+      };
+      if (requiresLiveScreen) {
+        snapshot.requiresLiveScreen = true;
+      }
       const candidate = {
         score,
         formEl: group.formEl,
         inputs: chosenInputs,
         submitEl,
-        snapshot: {
-          signature: hashSignature(sigInput),
-          isAuthForm,
-          fields,
-          submitLabel,
-          hasOAuthOrCaptcha,
-        },
+        captchaEl,
+        captchaRefreshEl,
+        captchaBox,
+        snapshot,
       };
       if (!best || candidate.score > best.score) {
         best = candidate;
       }
     }
-    if (!best && (hasCaptchaChallenge || (hasOAuthOrCaptcha && LOGIN_HINT_RE.test(pathname + " " + pageTitle)))) {
+    const hasChallengeWall = hasInteractiveCaptcha || hasGenericCaptchaWidget;
+    if (!best && (hasChallengeWall || (hasOAuth && LOGIN_HINT_RE.test(pathname + " " + pageTitle)))) {
       const sigInput = [origin, pathname, "1", "challenge-wall"].join("\n");
+      const wallSnapshot = {
+        signature: hashSignature(sigInput),
+        isAuthForm: true,
+        fields: [],
+        submitLabel: null,
+        hasOAuthOrCaptcha: true,
+      };
+      if (hasChallengeWall) {
+        wallSnapshot.requiresLiveScreen = true;
+      }
       return {
         score: 100,
         formEl: null,
         inputs: [],
         submitEl: null,
-        snapshot: {
-          signature: hashSignature(sigInput),
-          isAuthForm: true,
-          fields: [],
-          submitLabel: null,
-          hasOAuthOrCaptcha: true,
-        },
+        captchaEl: null,
+        captchaRefreshEl: null,
+        captchaBox: null,
+        snapshot: wallSnapshot,
       };
     }
     return best;
@@ -438,7 +948,29 @@ export const pageFormCore = String.raw`
 
 export const formInspectBody = String.raw`
   const primary = selectPrimaryForm();
-  return primary ? primary.snapshot : null;
+  if (!primary) return null;
+  return { snapshot: primary.snapshot, captchaBox: primary.captchaBox || null };
+`;
+
+export const formRefreshCaptchaBody = String.raw`
+  const primary = selectPrimaryForm();
+  if (!primary || !primary.snapshot.isAuthForm || primary.snapshot.signature !== payload.signature) {
+    return { ok: false, reason: "form_changed" };
+  }
+  if (!primary.captchaRefreshEl || isDisabledControl(primary.captchaRefreshEl) || typeof primary.captchaRefreshEl.click !== "function") {
+    return { ok: false, reason: "refresh_unavailable" };
+  }
+  primary.captchaRefreshEl.click();
+  return { ok: true };
+`;
+
+export const formCaptchaReadyBody = String.raw`
+  const primary = selectPrimaryForm({ includeLoadingCaptcha: true });
+  if (!primary || !primary.captchaEl) return true;
+  const tag = String(primary.captchaEl.tagName || "").toUpperCase();
+  if (tag !== "IMG") return true;
+  return primary.captchaEl.complete !== false
+    && (typeof primary.captchaEl.naturalWidth !== "number" || primary.captchaEl.naturalWidth > 0);
 `;
 
 export const formFillBatchBody = String.raw`
@@ -479,7 +1011,7 @@ export const formFillBatchBody = String.raw`
     if (typeof el.dispatchEvent === "function") {
       if (typeof InputEvent === "function") {
         el.dispatchEvent(new InputEvent("input", {
-          bubbles: true, composed: true, inputType: "insertText", data: null,
+          bubbles: true, composed: true, inputType: "insertText", data: entry.value,
         }));
       } else if (typeof Event === "function") {
         el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
@@ -492,6 +1024,12 @@ export const formFillBatchBody = String.raw`
     const unchanged = postValue === preValue;
     if (postValue !== entry.value && unchanged && isDeepActiveElement(el)) {
       fallbackIds.push(entry.id);
+    }
+  }
+  if (payload.blurAfterFill && fallbackIds.length === 0) {
+    const activeEl = getDeepActiveElement();
+    if (activeEl && typeof activeEl.blur === "function") {
+      activeEl.blur();
     }
   }
   return { ok: true, fallbackIds, lastFilledId };
@@ -512,11 +1050,20 @@ export const formFallbackFocusBody = String.raw`
 `;
 
 export const formSubmitBody = String.raw`
+  const preActiveEl = getDeepActiveElement();
+  const preActiveTag = preActiveEl ? String(preActiveEl.tagName || "").toUpperCase() : "";
+  if ((preActiveTag === "INPUT" || preActiveTag === "TEXTAREA") && typeof preActiveEl.blur === "function") {
+    preActiveEl.blur();
+  }
   const primary = selectPrimaryForm();
   if (!primary || !primary.snapshot.isAuthForm || primary.snapshot.signature !== payload.signature) {
     return { submitted: false, reason: "form_changed", method: "none" };
   }
-  if (primary.submitEl && !primary.submitEl.disabled && typeof primary.submitEl.click === "function") {
+  if (primary.submitEl && !isDisabledControl(primary.submitEl) && typeof primary.submitEl.click === "function") {
+    const activeEl = getDeepActiveElement();
+    if (activeEl && activeEl !== primary.submitEl && typeof activeEl.blur === "function") {
+      activeEl.blur();
+    }
     primary.submitEl.click();
     return { submitted: true, method: "click" };
   }

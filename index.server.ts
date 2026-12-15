@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   egoEmulationRpc,
   egoFormInspectRpc,
+  egoFormRefreshCaptchaRpc,
   egoFormSubmitRpc,
   egoInputRpc,
   egoNavigateRpc,
@@ -20,6 +21,11 @@ import {
 } from "./shared/contracts";
 import { egoMobileSettings } from "./shared/settings";
 import { registerAgentHooks } from "./server/agent-hooks";
+import {
+  createAgentResumer,
+  shouldResumeAfterControlRelease,
+  shouldResumeAfterFormSubmit,
+} from "./server/agent-resume";
 import { createController, type EgoController } from "./server/controller";
 import { createSpaceOwnerStore } from "./server/space-owners";
 import { createHandoffWatcher, type HandoffWatcher } from "./server/handoff-watcher";
@@ -70,6 +76,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const owners = createSpaceOwnerStore();
+  const resumer = createAgentResumer({ owners, settings });
   const summarySubscribers = new Set<(event: EgoSummaryEvent) => void>();
   let latestSummary: EgoSummaryEvent | null = null;
   const watcher: HandoffWatcher = createHandoffWatcher({
@@ -78,6 +85,7 @@ export default function contribute(server: PluginServerContext) {
     settings,
     wasSelfReleased: (spaceId) => controller.wasSelfReleased(spaceId),
     notify: (input) => server.notifications.send(input),
+    onSpaceEnteredWaiting: (spaceId) => resumer.resetSpace(spaceId),
     onSummary: (summary) => {
       const event: EgoSummaryEvent = { type: "summary", ...summary };
       latestSummary = event;
@@ -93,29 +101,41 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
-  server.handle(egoStatusRpc, () => controller.status());
+  server.handle(egoStatusRpc, async () => {
+    const result = await controller.status();
+    if (result.available) {
+      void watcher.pollOnce();
+    }
+    return result;
+  });
   server.handle(egoProfilesListRpc, () => controller.profilesList());
   server.handle(egoSpaceCreateRpc, async (input) => {
     const { space } = await controller.spaceCreate(input);
     // A corrupt space-owners.json must never fail an already-succeeded creation.
     try { owners.set(space.id, input.agentId ?? null); } catch {}
+    resumer.resetSpace(space.id);
     void watcher.pollOnce();
     return { space: { ...space, ownerAgentId: owners.get(space.id) } };
   });
   server.handle(egoSpaceOwnerRpc, ({ spaceId, agentId }) => {
     owners.set(spaceId, agentId);
+    resumer.resetSpace(spaceId);
     void watcher.pollOnce();
     return { ok: true };
   });
-  server.handle(egoSpaceControlRpc, async (input) => {
+  server.handle(egoSpaceControlRpc, async (input, { paseo }) => {
     const result = await controller.spaceControl(input);
     void watcher.pollOnce();
+    if (shouldResumeAfterControlRelease(input, result)) {
+      void resumer.resume(input.spaceId, "live_screen_done", paseo).catch(() => {});
+    }
     return result;
   });
   server.handle(egoSpaceCloseRpc, async (input) => {
     const result = await controller.spaceClose(input);
     if (result.ok) {
       try { owners.set(input.spaceId, null); } catch {}
+      resumer.resetSpace(input.spaceId);
     }
     void watcher.pollOnce();
     return result;
@@ -126,10 +146,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(egoInputRpc, (input) => controller.input(input));
   server.handle(egoEmulationRpc, (input) => controller.emulation(input));
   server.handle(egoFormInspectRpc, (input) => controller.inspectForm(input));
-  server.handle(egoFormSubmitRpc, async (input) => {
+  server.handle(egoFormRefreshCaptchaRpc, (input) => controller.refreshCaptcha(input));
+  server.handle(egoFormSubmitRpc, async (input, { paseo }) => {
     const result = await controller.submitForm(input);
-    if (input.mode === "inline" && result.completed) {
+    if (shouldResumeAfterFormSubmit(input, result)) {
       void watcher.pollOnce();
+      void resumer.resume(input.spaceId, "inline_quick_fill", paseo).catch(() => {});
     }
     return result;
   });
@@ -216,6 +238,7 @@ export default function contribute(server: PluginServerContext) {
   watcher.start();
 
   return async () => {
+    resumer.dispose();
     unregisterAgentHooks();
     watcher.stop();
     await unsubscribeSettings();

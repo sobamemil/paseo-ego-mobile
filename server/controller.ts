@@ -1,7 +1,7 @@
 import type { EgoMobileSettings } from "../shared/settings";
 import { z } from "zod";
 import {
-  EgoProfileSchema, egoFormInspectRpc, egoFormSubmitRpc, egoSpaceCreateRpc, egoSpaceControlRpc,
+  EgoProfileSchema, egoFormInspectRpc, egoFormRefreshCaptchaRpc, egoFormSubmitRpc, egoSpaceCreateRpc, egoSpaceControlRpc,
   egoSpaceCloseRpc, egoTabsListRpc, normalizeNavigationUrl, SpaceListSchema,
   type EgoEmulationPreset, type EgoFormSnapshot, type EgoOwnership, type EgoProfile, type EgoStreamEvent,
   type EgoTab, type EgoTaskSpace,
@@ -78,6 +78,17 @@ export interface EgoController {
     form: EgoFormSnapshot | null;
     url: string;
     completed?: boolean;
+    reason?: string;
+  }>;
+  refreshCaptcha(input: {
+    spaceId: number;
+    targetId: string;
+    signature: string;
+    mode?: "controlled" | "inline";
+  }): Promise<{
+    ok: boolean;
+    form: EgoFormSnapshot | null;
+    url?: string;
     reason?: string;
   }>;
   openStream(input: {
@@ -501,6 +512,48 @@ export function createController(deps: ControllerDeps): EgoController {
         const parsed = egoFormSubmitRpc.output.safeParse(raw);
         if (!parsed.success) {
           return { ok: false, submitted: false, form: null, url: "", reason: "invalid_form_response" };
+        }
+        return parsed.data;
+      } finally {
+        if (mode === "inline") {
+          selfReleased.set(input.spaceId, now());
+        }
+      }
+    },
+
+    async refreshCaptcha(input) {
+      const mode = input.mode ?? "controlled";
+      if (mode === "inline") {
+        if (controlled.has(input.spaceId)) {
+          return { ok: false, form: null, reason: "space_in_use" };
+        }
+      } else if (!controlled.has(input.spaceId)) {
+        return { ok: false, form: null, reason: "control lease required" };
+      } else {
+        touchActivity(input.spaceId);
+      }
+      if (!input.targetId) {
+        return { ok: false, form: null, reason: "targetId required" };
+      }
+      if (!input.signature.trim()) {
+        return { ok: false, form: null, reason: "signature required" };
+      }
+      if (mode === "inline") {
+        selfReleased.set(input.spaceId, now());
+      }
+      try {
+        const raw = await deps.bridge.request("POST", "/form/refresh-captcha", {
+          spaceId: input.spaceId,
+          targetId: input.targetId,
+          signature: input.signature,
+          mode,
+        }).catch(() => null);
+        if (raw === null) {
+          return { ok: false, form: null, reason: "refresh_captcha_failed" };
+        }
+        const parsed = egoFormRefreshCaptchaRpc.output.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, form: null, reason: "invalid_form_response" };
         }
         return parsed.data;
       } finally {
