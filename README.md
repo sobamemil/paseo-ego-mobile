@@ -1,52 +1,66 @@
-# Ego Mobile
+<p align="center">
+  <img src="assets/promo/en/01-hero.png" width="100%" alt="Ego Mobile showing the same sample browser tab on a computer and a phone">
+</p>
 
-Ego Mobile shows a local [ego lite](https://ego.app) browser in Paseo. The client offers Live Screen, Direct Screen Typing, and Quick Fill for recognized multilingual forms. A chat footer can show an inline sign-in card for spaces bound to that agent or unassigned waiting spaces.
+<h1 align="center">Ego Mobile</h1>
 
-## Setup
+<p align="center"><strong>When your agent pauses, pick up the same browser tab on your phone.</strong></p>
 
-Use Paseo 0.20.3 or later on macOS, Linux, or Windows. Install ego lite on the daemon host. The server resolves `ego-browser` across the configured path, `EGO_BROWSER_PATH` and `EGO_BROWSER_BIN`, `PATH` (including `.exe`, `.cmd`, and `.bat` on Windows), and OS-specific install directories. The client targets mobile, desktop, and web.
+<p align="center">
+  <img alt="Ego Mobile 0.7.2" src="https://img.shields.io/badge/version-0.7.2-61E7FB?style=flat-square">
+  <img alt="Paseo 0.20.3+" src="https://img.shields.io/badge/Paseo-0.20.3%2B-A7A5FF?style=flat-square">
+  <img alt="Mobile, desktop and web" src="https://img.shields.io/badge/client-mobile%20%2F%20desktop%20%2F%20web-6BFACD?style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-82BFFF?style=flat-square"></a>
+</p>
 
-## Client entry points
+<p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a></p>
 
-`index.client.tsx` registers a screen, a sidebar header item, a settings screen, a Workspace Panel, a global Command Center item, a chat footer item, and the workspace command `/ego-mobile`. The panel uses the selected space name as its title and restores the default title in the list or offline state. `BrowserScreen` auto-recovers when `ego lite` becomes reachable and includes a Retry button on the offline view. Direct Screen Typing includes an inline Paste bar above the soft keyboard, locks viewport pan responders against parent swipe stealing, and preserves Live Screen mode across multi-step sign-in flows once selected. Desktop web isolates DOM wheel listeners inside `client/web.ts` gated by `Platform.OS === "web"`, and preserves hidden-input focus when pressing utility keys (`Tab`, `Esc`, `Backspace`).
+## Quick start
 
-## Host settings
+1. Install [ego lite](https://ego.app) on the **computer running the Paseo daemon** (macOS, Linux or Windows). You need Paseo **0.20.3 or later** and the Ego Mobile plugin enabled on that host.
+2. Open **Settings → Plugins → Ego Mobile Settings**. Check that ego lite is connected. If it is not, start it on the host and retry.
+3. Enter `/ego-mobile` in a workspace or open **Ego Mobile** from the sidebar, Command Center or a workspace panel. Choose an existing browser space or create one.
+4. Check the site and space before interacting. When you want to return control, choose **Done**. Closing the view is not a request to resume the agent.
 
-The settings screen (`client/settings.tsx`) opens with a live host connection card showing `ego lite` availability, detected profile count, space count, waiting count, and a refresh button. Every option includes an expandable `ⓘ` help note, grouped into three sections:
+## Three views of the same workspace
 
-| Section | Setting | Default | Behavior |
-| --- | --- | --- | --- |
-| Display & Stream | Frame format | `jpeg` | Segmented toggle for `JPEG` or `WebP`. |
-| Display & Stream | Quality | `medium` | Segmented toggle for `low`, `medium`, or `high`. |
-| Display & Stream | Auto-release when idle | `120` seconds | Whole seconds from `30` to `900`. Clears emulation, stops streams, and releases space control. |
-| Agent Handoff & Alerts | Auto-bind browsers to chats | On | Inject `PASEO_EGO_MOBILE_AGENT_ID`, `ego_mobile_bind_space`, and a short system note across all providers. |
-| Agent Handoff & Alerts | Auto-resume agent when done | On | Wake the idle bound agent with a fixed resume prompt after explicit Done release or completed inline Quick Fill sign-in. |
-| Agent Handoff & Alerts | Show unassigned waiting spaces | On | Show unowned waiting spaces in chat when no space is bound to the current agent. |
-| Agent Handoff & Alerts | Notify on sign-in requests | On | Notify on a transition into a waiting state. |
-| Agent Handoff & Alerts | Waiting check interval | `5` seconds | Whole seconds from `3` to `60`. |
-| Browser & Search | Default profile | Default (automatic) | Choose a loaded profile by name when ego lite is reachable. |
-| Browser & Search | Default search engine | Google (`{query}`) | One-tap preset chips (`Google`, `DuckDuckGo`, `Naver`, `Custom`). Custom expands an HTTP/HTTPS URL field supporting `{query}`. |
-| Browser & Search | Advanced: ego-browser path | Empty | Collapsible path override. Blank enables automatic detection. |
+The illustrations below use sample data. See the [settings and privacy guide](OVERVIEW.md) for defaults and limits.
 
-## Server contract
+### 02 · Pick up a waiting task
 
-The server handles fourteen RPCs:
+A card in the chat footer can show a waiting space linked to that conversation. **Quick Fill** offers a compact view of recognized forms in several languages. If a supported text CAPTCHA appears as an image, you read it yourself. Use **Live Screen** for the full site, single sign-on and interactive challenges.
 
-- Status, profiles, and spaces: `ego.status`, `ego.profiles.list`, `ego.space.create`, `ego.space.owner`, `ego.space.control`, `ego.space.close`
-- Tabs and navigation: `ego.tabs.list`, `ego.tab.action`, `ego.navigate`
-- Interaction: `ego.input`, `ego.emulation`, `ego.form.inspect`, `ego.form.captcha.refresh`, `ego.form.submit`
+![Chat card with Quick Fill and Live Screen options](assets/promo/en/02-inline-quick-fill.png)
 
-The two subscriptions are `ego.stream` for tab frames and state, and `ego.summary` for space lists and handoff status. `agent.open.before` binds non-background agents across all providers, and `agent.archive.after` cleans up archived agent ownership. Closing `BrowserSession` sends a best-effort control release on unmount without auto-resuming, while **Done** (`hand_to_agent`) and completed inline Quick Fill submissions release control and optionally wake the idle bound agent via `server/agent-resume.ts`.
+### 03 · Use the full tab
 
-## Runtime and data
+In **Live Screen**, switch tabs, scroll, zoom or change the page layout. **Direct Screen Typing** lets you type in a focused field and use shortcuts such as Tab, Esc and Paste. The view stays on the page through a multi-step flow until you switch back.
 
-The plugin stores space-to-agent mappings and runtime files under `PASEO_PLUGIN_DATA_DIR` (or `PASEO_HOME/plugin-data/<plugin-id>`). The runtime directory uses mode `0700` and `worker.mjs`, `worker-config.json`, and `worker-ready.json` are written atomically with mode `0600`. The bootstrap loader isolates per-launch configuration via `file://` module URL query parameters so shared `ego Helper (Node)` `process.env` state never leaks across runs. The worker uses a minimal environment whitelist, binds loopback only, checks Bearer tokens in constant time, caps JSON request bodies at 256 KB (`413`), and enforces a `POST /cdp` allowlist (`403` otherwise).
+![Sample notes page with direct typing and utility keys](assets/promo/en/03-live-screen.png)
 
-Quick Fill inspects form metadata (labels, field types, autocomplete hints, or `fallbackKind` when no label is present), detects native and safe non-standard `onclick` / detached SPA submit controls, captures bounded cropped raster screenshots (up to 96 KB base64) for inline image CAPTCHAs while keeping interactive CAPTCHAs on Live Screen, and injects values with `Runtime.callFunctionOn` structured arguments rather than `Runtime.evaluate` string concatenation. Passive `/spaces?passive=1` polls and `/heartbeat` calls do not keep the worker alive indefinitely, so the worker exits when idle without active streams, controlled spaces, or waiting spaces.
+### 04 · Choose your defaults
+
+Pick the profile used for **new** spaces, adjust frame quality or change idle release time. You can configure chat binding, notifications and automatic resume separately. Settings belong to the host, not just your phone.
+
+![Host settings showing quality, idle release and default profile](assets/promo/en/04-settings-profiles.png)
+
+## How the handoff works
+
+```mermaid
+flowchart LR
+    A["Paseo chat or workspace"] <--> B["Ego Mobile client"]
+    B <--> C["Paseo daemon on host"]
+    C <--> D["Local worker"]
+    D <--> E["ego lite browser space"]
+    C -.->|Optional resume| F["Linked idle agent"]
+```
+
+**Done** can wake an idle, linked agent if the handoff succeeds and auto-resume is enabled. A completed **inline** Quick Fill submission can do the same. An unfinished form, closing the screen or an idle timeout is not a completion signal.
+
+> **Privacy:** The local worker listens on loopback. Screen images and your input still travel between Paseo and the host. Use only trusted devices and your own authorized spaces. Do not paste sensitive values into agent messages.
 
 ## Development
 
-- `npm run typecheck` checks the client and server with TypeScript.
-- `npm test` runs `tsx --test tests/*.test.ts`. The worker harness uses a simulated browser.
-- `npm run check` combines type checking and the test suite.
-- Keep browser globals out of client components. Put web-only DOM listeners in `client/web.ts`.
+With dependencies installed, run `npm run check` for TypeScript and the test suite. The browser harness uses simulated data; these checks do not replace an end-to-end device test.
+
+[Host settings and limitations](OVERVIEW.md) · [MIT license](LICENSE)

@@ -1,30 +1,43 @@
-# Ego Mobile
+# Ego Mobile 0.7.2
 
-Ego Mobile lets you take over when an agent pauses on a browser login, two-factor prompt, or CAPTCHA, and finish it directly from Paseo on your phone, tablet, desktop, or browser. Open **Ego Mobile** from the Paseo sidebar, Command Center, a Workspace Panel, the `/ego-mobile` workspace command, or the sign-in card at the bottom of an agent chat. A panel updates its title to the active space name and restores the default title when you return to the space list.
+Use the **same ego lite browser space** from Paseo on mobile, desktop or the web. The browser runs on the daemon host. Changing clients does not create a separate copy of the page.
 
-## Setup
+## Connect the host
 
-Ego Mobile requires Paseo 0.20.3 or later on macOS, Linux, or Windows. Install ego lite on the same machine as the Paseo daemon first. The daemon checks any configured path, `EGO_BROWSER_PATH`, `EGO_BROWSER_BIN`, `PATH`, and standard per-OS installation folders to locate `ego-browser` automatically.
+- Use **Paseo 0.20.3+** and install ego lite on the same macOS, Linux or Windows computer as the Paseo daemon.
+- Check **Settings → Plugins → Ego Mobile Settings**. The connection card shows profile, space and waiting counts when connected. If offline, start ego lite and use **Retry**. Set **Advanced: ego-browser path** only when automatic detection misses your installation.
+- Open Ego Mobile from the sidebar, Command Center, a workspace panel or `/ego-mobile` in a workspace. A panel title follows your selected space and resets on return to the list.
 
-Open **Settings → Plugins → Ego Mobile Settings** to check the live connection card at the top. When connected, it displays the detected profile count, active space count, and waiting spaces. If automatic detection cannot find `ego-browser`, expand **Advanced: ego-browser path** in the settings screen and enter the executable path.
+## Which view should I use?
 
-## Quick Fill and Live Screen
+| Situation | View |
+| --- | --- |
+| A linked task is waiting | Check the card at the bottom of that chat. Verify the space and destination before interacting. |
+| A supported form is recognized | **Quick Fill** can present a compact form in the chat card or browser view. Recognition supports multiple languages but is not universal. A supported image CAPTCHA still needs a person to read it. |
+| You need the full page | **Live Screen** shows the active tab. Scroll, zoom, switch tabs, choose a desktop or mobile layout and use **Direct Screen Typing** for focused fields. It stays selected across multi-step pages. |
+| The site uses SSO or an interactive challenge | Use the original site in Live Screen. A native OS prompt or a browser extension may still require the host computer. |
 
-- **Quick Fill**: Detects login, sign-up, and verification forms across multiple languages, including non-standard `onclick` and detached SPA submit controls, and renders native fields inside the chat footer card or the browser view. When a login form includes an image-based text CAPTCHA, Quick Fill captures only the cropped CAPTCHA image box with an optional refresh button so you can type it manually. Interactive challenges (reCAPTCHA, Turnstile, hCaptcha) and single sign-on flows stay on **Live Screen**.
-- **Live Screen**: Streams the active browser tab so you can tap, scroll (including mouse wheel scrolling on desktop web), switch between desktop and mobile layouts, manage tabs, handle browser dialogs, and type or paste text through the Direct Screen Typing utility bar. Staying in **Live Screen** persists across multi-step sign-in screens until you explicitly switch back to **Quick Fill**. If `ego lite` starts offline, the screen recovers automatically once reachable and provides a **Retry** button.
-- **Chat binding and auto-resume**: When enabled, non-background agents across all providers receive the `ego_mobile_bind_space` tool so waiting spaces appear right inside that conversation. Unassigned waiting spaces can also appear in chat when no space is bound to the current agent. When **Auto-resume agent when done** is enabled (default), tapping **Done** or finishing an inline Quick Fill sign-in sends a short fixed prompt to wake the idle bound agent and continue its task.
-- **Returning control**: Tap **Done** when finished to return control to the agent. Closing the screen also releases control without auto-resuming, and reaching the idle auto-release timeout clears viewport emulation, stops active streams, and returns control automatically.
+### Returning to the agent
 
-## Settings
+Chat binding makes it possible to associate a space with a conversation; opening a chat alone does not guarantee a match. If enabled, an unassigned waiting space may appear where no linked space is available.
 
-Settings are grouped into three sections, and each option includes an expandable `ⓘ` help note:
+**Done** can resume a linked, idle agent after a successful handoff. Completing a supported Quick Fill form **inside chat** can also request a resume. A form that remains open, closing the browser view, or idle release does not request one. Running, unavailable or permission-blocked agents may not resume. Check the chat for the next message.
 
-- **Display & Stream**: Frame format (`JPEG` by default or `WebP`), quality (`Low`, `Medium`, `High`), and idle auto-release timeout (`30–900` seconds, default `120`).
-- **Agent Handoff & Alerts**: Toggle automatic chat binding (`ego_mobile_bind_space`), automatic agent resume when done, unassigned waiting spaces in chat, sign-in request notifications, and the waiting check interval (`3–60` seconds, default `5`).
-- **Browser & Search**: Choose the default ego lite profile by name when connected, pick a default address bar search engine with one-tap presets (`Google`, `DuckDuckGo`, `Naver`, or a `Custom` URL template using `{query}`), and optionally override the `ego-browser` executable path.
+## Host preferences
 
-## Privacy, security, and limits
+| Option | Default | Choices |
+| --- | --- | --- |
+| Frame format and quality | JPEG · Medium | JPEG or WebP; Low, Medium or High |
+| Auto-release when idle | 120 seconds | 30–900 whole seconds |
+| Chat binding and auto-resume | Both on | Independent switches |
+| Unassigned spaces and sign-in alerts | Both on | Independent switches |
+| Waiting check interval | 5 seconds | 3–60 whole seconds |
+| Profile for new spaces | Automatic | A profile available on this host |
+| Search engine | Google | DuckDuckGo, Naver or a custom HTTP(S) template with `{query}` |
+| Browser path | Automatic | Optional path to the host executable |
 
-To bridge the local browser, the plugin generates `worker.mjs`, `worker-config.json`, and `worker-ready.json` with owner-only permissions (`0600`) inside a private runtime directory (`0700`), and passes launch configuration via isolated module URL query parameters without mutating shared host environment variables. The bridge listens only on loopback, authenticates requests with a per-launch Bearer token, restricts `POST /cdp` to navigation, input, dialog, and viewport emulation methods, and exits automatically once no active streams, controlled spaces, or waiting spaces remain.
+## What leaves the browser?
 
-Quick Fill inspects only form metadata such as field labels, input types, and autocomplete hints, without reading existing field values, browser cookies, or CAPTCHA image URLs. For image-based text CAPTCHAs, only a bounded cropped raster screenshot (up to 96 KB base64) is returned for manual human entry. Auto-resume prompts contain only the space number and never include page content, URLs, or credentials. Screen frames and submitted text travel through Paseo between your client and daemon host, so visible browser tabs can contain sensitive information. Ego Mobile does not include a credential vault, and native desktop OS/browser popups (such as macOS Keychain or extension verification sheets) or interactive OAuth and CAPTCHA challenges must be handled directly on **Live Screen** or on the host machine.
+The worker listens on host loopback, **not** on a public interface. That does not make the session device-only: screen frames and input travel between Paseo and the host. An inline form can display field labels and a cropped challenge image. Resume notices use a fixed message and the space number, not the text of the page. Ego Mobile is not a password manager.
+
+Use only a trusted host and authorized browser spaces. Review visible tabs and notification previews before sharing a screen. If the destination or handoff looks unfamiliar, stop and confirm it on the host.
