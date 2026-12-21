@@ -1,4 +1,5 @@
 import { Platform } from "react-native";
+import type { ClientRuntime } from "../shared/browser";
 
 export const isWeb = Platform.OS === "web";
 
@@ -96,4 +97,94 @@ export function scheduleWebRefocus(callback: () => void): () => void {
   }
   const timer = setTimeout(callback, 0);
   return () => clearTimeout(timer);
+}
+
+interface MobileUserAgentData {
+  readonly mobile?: unknown;
+}
+
+interface WebNavigatorLike {
+  readonly userAgent?: unknown;
+  readonly maxTouchPoints?: unknown;
+  readonly userAgentData?: MobileUserAgentData | null;
+}
+
+interface WebMediaQueryListLike {
+  readonly matches?: unknown;
+}
+
+interface WebDocumentLike {
+  readonly visibilityState?: unknown;
+  hasFocus?: () => boolean;
+}
+
+interface WebGlobals {
+  readonly paseoDesktop?: unknown;
+  readonly navigator?: WebNavigatorLike;
+  readonly document?: WebDocumentLike;
+  matchMedia?: (query: string) => WebMediaQueryListLike;
+}
+
+function webGlobals(): WebGlobals {
+  return globalThis as unknown as WebGlobals;
+}
+
+const MOBILE_USER_AGENT_RE = /Android|iPhone|iPad|iPod|Mobile/i;
+const IPAD_DESKTOP_USER_AGENT_RE = /Macintosh/;
+const COARSE_POINTER_QUERY = "(pointer: coarse)";
+const FINE_POINTER_QUERY = "(pointer: fine)";
+
+function isWebMobile(navigatorLike: WebNavigatorLike | undefined, globals: WebGlobals): boolean {
+  if (navigatorLike?.userAgentData?.mobile === true) {
+    return true;
+  }
+  const userAgent = typeof navigatorLike?.userAgent === "string" ? navigatorLike.userAgent : "";
+  if (
+    typeof navigatorLike?.maxTouchPoints === "number"
+    && navigatorLike.maxTouchPoints > 1
+    && IPAD_DESKTOP_USER_AGENT_RE.test(userAgent)
+  ) {
+    return true;
+  }
+  if (MOBILE_USER_AGENT_RE.test(userAgent)) {
+    return true;
+  }
+  if (typeof globals.matchMedia !== "function") {
+    return false;
+  }
+  try {
+    const coarse = globals.matchMedia(COARSE_POINTER_QUERY).matches === true;
+    const fine = globals.matchMedia(FINE_POINTER_QUERY).matches === true;
+    return coarse && !fine;
+  } catch {
+    return false;
+  }
+}
+
+/** Detect the client runtime without touching DOM globals outside a web platform. */
+export function detectClientRuntime(): ClientRuntime {
+  if (Platform.OS === "ios" || Platform.OS === "android") {
+    return "native_mobile";
+  }
+  if (Platform.OS !== "web") {
+    return "desktop_web";
+  }
+  const globals = webGlobals();
+  const desktopBridge = globals.paseoDesktop;
+  if (typeof desktopBridge === "object" && desktopBridge !== null) {
+    return "desktop_electron";
+  }
+  return isWebMobile(globals.navigator, globals) ? "mobile_web" : "desktop_web";
+}
+
+/** True only when the document is visible and has keyboard focus on web. */
+export function isWebDocumentFocused(): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  const documentLike = webGlobals().document;
+  if (!documentLike || documentLike.visibilityState !== "visible") {
+    return false;
+  }
+  return typeof documentLike.hasFocus === "function" && Boolean(documentLike.hasFocus());
 }

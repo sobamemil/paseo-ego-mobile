@@ -194,7 +194,8 @@ export function BrowserScreen({ theme, layout, params, onTitleChange }: BrowserS
     <SpacesList theme={theme} compact={layout.compact} spaces={spaces} activeSpaceId={active}
       busy={busy} onSelect={(id) => { setInitialMode(null); setSpaceId(id); }}
       onCreate={(name) => void run(async () => {
-        const result = await createSpace({ name });
+        const agentId = params?.agentId;
+        const result = await createSpace({ name, ...(agentId ? { agentId } : {}) });
         setInitialMode(null);
         setSpaceId(result.space.id);
       })}

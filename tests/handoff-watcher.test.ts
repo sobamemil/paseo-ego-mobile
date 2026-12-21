@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSpaceOwnerStore, type SpaceOwnerStore } from "../server/space-owners";
@@ -48,7 +48,12 @@ function watcherWith(
     notifyOnHandoff?: boolean;
   } = {},
 ) {
-  const notifications: Array<{ body: string; spaceId: string }> = [];
+  const notifications: Array<{
+    body: string;
+    spaceId: string;
+    open: unknown;
+    data: Record<string, string>;
+  }> = [];
   const enteredWaitingIds: number[] = [];
   const summaries: Array<{
     available: boolean;
@@ -67,7 +72,12 @@ function watcherWith(
     }),
     wasSelfReleased: () => options.selfReleased ?? false,
     notify: (input) => {
-      notifications.push({ body: input.body, spaceId: input.data.spaceId });
+      notifications.push({
+        body: input.body,
+        spaceId: input.data.spaceId,
+        open: input.open,
+        data: input.data,
+      });
     },
     onSpaceEnteredWaiting: (spaceId) => enteredWaitingIds.push(spaceId),
     onSummary: (summary) => summaries.push(summary),
@@ -86,7 +96,13 @@ test("first poll seeds ownership without notifying", async () => {
   assert.equal(notifications.length, 0, "seeding never notifies");
   assert.equal(summary?.waitingCount, 1);
   assert.equal(summary?.totalSpaces, 1);
-  assert.deepEqual(summary?.waitingSpaces[0], { ownerAgentId: null, id: 1, name: "demo", recentTabTitles: ["Doc"] });
+  assert.deepEqual(summary?.waitingSpaces[0], {
+    ownerAgentId: null,
+    ownerStatus: "unassigned",
+    id: 1,
+    name: "demo",
+    recentTabTitles: ["Doc"],
+  });
   assert.equal(summaries.length, 1);
 });
 
@@ -230,7 +246,14 @@ test("each successful poll updates both owner lists, prunes, and fails closed on
   assert.equal(summary?.waitingSpaces[0].ownerAgentId, "another");
   assert.equal(summary?.spaces[0].ownerAgentId, "another");
   writeFileSync(filePath, "{");
-  assert.equal((await watcher.pollOnce())?.waitingSpaces[0].ownerAgentId, null);
+  const malformedSummary = await watcher.pollOnce();
+  assert.equal(malformedSummary?.waitingSpaces[0].ownerAgentId, null);
+  assert.equal(malformedSummary?.waitingSpaces[0].ownerStatus, "unknown");
+  assert.equal(malformedSummary?.spaces[0].ownerAgentId, null);
+  assert.equal(owners.get(1), null);
+  assert.equal(owners.getEntry(1), null);
+  assert.equal(owners.getResumeAgentId(1), null);
+  assert.equal(owners.isHealthy(), false);
 });
 
 test("pollOnce called during an in-flight poll schedules one immediate follow-up poll", async () => {
@@ -273,4 +296,113 @@ test("pollOnce called during an in-flight poll schedules one immediate follow-up
   assert.equal(pollCount, 2, "runs one immediate follow-up poll");
   assert.equal(summaries.length, 2);
   assert.equal(summaries[1].waitingCount, 0, "follow-up poll publishes updated post-submit state");
+});
+
+test("archived and unknown ownership tombstones are excluded from notification and marked in summary", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-watch-tombstones-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const orderPath = join(dir, "owners.json");
+  const owners = createSpaceOwnerStore({ filePath: orderPath });
+
+  const spaces: EgoTaskSpace[] = [
+    { id: 20, name: "archived-space", ownership: "agent", recentTabTitles: [] },
+    { id: 21, name: "unknown-space", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { owners });
+  await watcher.pollOnce();
+
+  // Archived tombstone: owner becomes null and status archived, transition stays silent.
+  owners.set(20, "owner-archived");
+  owners.archiveAgent("owner-archived");
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  let summary = await watcher.pollOnce();
+  const archivedWaiting = summary?.waitingSpaces.find((space) => space.id === 20);
+  assert.equal(archivedWaiting?.ownerAgentId, null);
+  assert.equal(archivedWaiting?.ownerStatus, "archived");
+  assert.equal(summary?.spaces.find((space) => space.id === 20)?.ownerAgentId, null);
+  assert.equal(notifications.length, 0);
+
+  // Malformed disk makes ownership unknown and suppresses notification.
+  owners.set(21, "owner-missing");
+  writeFileSync(orderPath, "{");
+  spaces[1] = { ...spaces[1], ownership: "agentDelegatedToUser" };
+  summary = await watcher.pollOnce();
+  const unknownWaiting = summary?.waitingSpaces.find((space) => space.id === 21);
+  assert.equal(unknownWaiting?.ownerAgentId, null);
+  assert.equal(unknownWaiting?.ownerStatus, "unknown");
+  assert.equal(summary?.spaces.find((space) => space.id === 21)?.ownerAgentId, null);
+  assert.equal(notifications.length, 0);
+});
+
+test("handoff notifications open the bound agent or the browser screen with spaceId", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-watch-open-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owners = createSpaceOwnerStore({ filePath: join(dir, "owners.json") });
+  owners.set(30, "owner-agent", { resumeAgentId: "child-agent" });
+
+  const spaces: EgoTaskSpace[] = [
+    { id: 30, name: "owned-space", ownership: "agent", recentTabTitles: [] },
+    { id: 31, name: "unassigned-space", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { owners });
+  await watcher.pollOnce();
+
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  spaces[1] = { ...spaces[1], ownership: "agentDelegatedToUser" };
+  await watcher.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(notifications.length, 2);
+  const owned = notifications.find((entry) => entry.spaceId === "30");
+  const unassigned = notifications.find((entry) => entry.spaceId === "31");
+  assert.deepEqual(owned?.open, { type: "agent", agentId: "owner-agent" });
+  assert.deepEqual(unassigned?.open, {
+    type: "screen",
+    screenId: "browser",
+    params: { spaceId: "31" },
+  });
+  assert.deepEqual(unassigned?.data, { spaceId: "31" });
+});
+
+test("unhealthy metadata suppresses handoff notification until repaired", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-watch-health-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "owners.json");
+  const owners = createSpaceOwnerStore({ filePath });
+  owners.set(40, "agent-40");
+  writeFileSync(filePath, "{");
+  const spaces: EgoTaskSpace[] = [
+    { id: 40, name: "recovered", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { owners });
+  await watcher.pollOnce();
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 0, "unhealthy metadata suppresses handoff notification");
+  writeFileSync(filePath, '{"40":"agent-40"}');
+  await watcher.pollOnce();
+  assert.equal(notifications.length, 0, "still waiting does not re-notify after recovery");
+  assert.equal(owners.isHealthy(), true);
+  assert.equal(owners.get(40), "agent-40");
+});
+
+test("disk read failures mark ownership unknown and suppress handoff notification", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-watch-read-failure-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "owners.json");
+  const owners = createSpaceOwnerStore({ filePath });
+  owners.set(41, "agent-41");
+  rmSync(filePath);
+  mkdirSync(filePath);
+  const spaces: EgoTaskSpace[] = [
+    { id: 41, name: "unreadable", ownership: "agent", recentTabTitles: [] },
+  ];
+  const { watcher, notifications } = watcherWith(bridgeWith(spaces), { owners });
+  await watcher.pollOnce();
+  spaces[0] = { ...spaces[0], ownership: "agentDelegatedToUser" };
+  const summary = await watcher.pollOnce();
+  assert.equal(summary?.waitingSpaces[0].ownerAgentId, null);
+  assert.equal(summary?.waitingSpaces[0].ownerStatus, "unknown");
+  assert.equal(notifications.length, 0);
+  assert.equal(owners.isHealthy(), false);
+  assert.equal(owners.get(41), null);
 });

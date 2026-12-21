@@ -1,4 +1,4 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
 import {
   egoEmulationRpc,
   egoFormInspectRpc,
@@ -16,6 +16,7 @@ import {
   egoSummarySubscription,
   egoTabActionRpc,
   egoTabsListRpc,
+  egoWindowOpenRpc,
   type EgoStreamEvent,
   type EgoSummaryEvent,
 } from "./shared/contracts";
@@ -27,6 +28,7 @@ import {
   shouldResumeAfterFormSubmit,
 } from "./server/agent-resume";
 import { createController, type EgoController } from "./server/controller";
+import { openDesktopEgoWindow } from "./server/desktop-window";
 import { createSpaceOwnerStore } from "./server/space-owners";
 import { createHandoffWatcher, type HandoffWatcher } from "./server/handoff-watcher";
 import { createWorkerBridge, resolveEgoBrowserPath, type WorkerBridge } from "./server/worker-manager";
@@ -140,6 +142,13 @@ export default function contribute(server: PluginServerContext) {
     void watcher.pollOnce();
     return result;
   });
+  server.handle(egoWindowOpenRpc, () =>
+    openDesktopEgoWindow({
+      resolvedEgoPath: runtimeState.resolvedEgoPath,
+      platform: process.platform,
+      runCommand: execCommand,
+    }),
+  );
   server.handle(egoTabsListRpc, (input) => controller.tabsList(input));
   server.handle(egoTabActionRpc, (input) => controller.tabAction(input));
   server.handle(egoNavigateRpc, (input) => controller.navigate(input));

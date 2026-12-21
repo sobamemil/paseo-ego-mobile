@@ -15,6 +15,8 @@ export type AgentResumeSkipReason =
   | "duplicate"
   | "agent_unavailable"
   | "archived"
+  | "metadata_unavailable"
+  | "ownership_changed"
   | "internal"
   | "closed"
   | "provider_unavailable"
@@ -120,9 +122,20 @@ export function createAgentResumer(deps: AgentResumerDeps): AgentResumer {
     try {
       deps.owners.syncFromDisk();
     } catch {
-      // Keep the last valid owner map when on-disk metadata is malformed.
+      return { resumed: false, agentId: null, reason: "metadata_unavailable" };
     }
-    const agentId = deps.owners.get(spaceId);
+    if (!deps.owners.isHealthy()) {
+      return { resumed: false, agentId: null, reason: "metadata_unavailable" };
+    }
+    const entry = deps.owners.getEntry(spaceId);
+    if (!entry) {
+      return { resumed: false, agentId: null, reason: "no_owner" };
+    }
+    if (entry.archived) {
+      return { resumed: false, agentId: entry.ownerAgentId, reason: "archived" };
+    }
+    const initialOwnerAgentId = entry.ownerAgentId;
+    const agentId = deps.owners.getResumeAgentId(spaceId) ?? entry.ownerAgentId;
     if (!agentId) {
       return { resumed: false, agentId: null, reason: "no_owner" };
     }
@@ -173,6 +186,30 @@ export function createAgentResumer(deps: AgentResumerDeps): AgentResumer {
         || (agent.pendingPermissions?.length ?? 0) > 0
       ) {
         return { resumed: false, agentId, reason: "busy" };
+      }
+
+      // Re-sync and verify immediately before send so a rebind or archive during
+      // the agent status check never messages the previous owner.
+      try {
+        deps.owners.syncFromDisk();
+      } catch {
+        return { resumed: false, agentId, reason: "metadata_unavailable" };
+      }
+      if (!deps.owners.isHealthy()) {
+        return { resumed: false, agentId, reason: "metadata_unavailable" };
+      }
+      const currentEntry = deps.owners.getEntry(spaceId);
+      if (!currentEntry) {
+        return { resumed: false, agentId, reason: "no_owner" };
+      }
+      if (currentEntry.archived) {
+        return { resumed: false, agentId: currentEntry.ownerAgentId, reason: "archived" };
+      }
+      if (
+        currentEntry.ownerAgentId !== initialOwnerAgentId
+        || currentEntry.resumeAgentId !== agentId
+      ) {
+        return { resumed: false, agentId, reason: "ownership_changed" };
       }
 
       const message = buildAgentResumeMessage(spaceId, source);

@@ -64,8 +64,21 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     description: messages.message("title"),
     argumentHint: "",
-    onSubmit: ({ openScreen }) => {
-      openScreen({ screenId: "browser" });
+    onSubmit: ({ openScreen, workspaceLayout }) => {
+      const state = workspaceLayout?.get?.();
+      const focusedTabId = state?.focusedTabId
+        ?? state?.panes?.find((pane) => pane.id === state.focusedPaneId)?.activeTabId
+        ?? null;
+      const focusedTab = focusedTabId
+        ? state?.tabs?.find((tab) => tab.id === focusedTabId)
+        : undefined;
+      const agentId = focusedTab?.panelId === "paseo/agent"
+        ? focusedTab.params?.agentId
+        : undefined;
+      openScreen({
+        screenId: "browser",
+        ...(typeof agentId === "string" && agentId.trim().length > 0 ? { params: { agentId } } : {}),
+      });
     },
   });
   return () => {

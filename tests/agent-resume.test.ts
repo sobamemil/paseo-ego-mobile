@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -29,6 +29,7 @@ function createFakePaseo(
   options: {
     refreshDelayMs?: number;
     sendError?: Error | null;
+    onRefresh?: (agentId: string) => void | Promise<void>;
   } = {},
 ) {
   const sent: Array<{ agentId: string; text: string; options: unknown }> = [];
@@ -44,6 +45,9 @@ function createFakePaseo(
               await new Promise((resolve) => setTimeout(resolve, options.refreshDelayMs));
             }
             const agent = agents[agentId];
+            if (agent) {
+              await options.onRefresh?.(agentId);
+            }
             return agent ? { agent, project: null } : null;
           },
           async send(text: string, sendOptions?: unknown) {
@@ -301,4 +305,182 @@ test("createAgentResumer guards against unbound, busy, archived, closed, interna
   assert.deepEqual(await resumer.resume(12, "live_screen_done", paseo), {
     resumed: false, agentId: null, reason: "disposed",
   });
+});
+
+test("createAgentResumer prefers the bound subagent resumeAgentId over the root owner", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-resume-child-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owners = createSpaceOwnerStore({ filePath: join(dir, "owners.json") });
+  const settings = () => EgoMobileSettingsSchema.parse({ autoResumeAgent: true });
+  const resumer = createAgentResumer({ owners, settings, now: () => 100_000 });
+  const { paseo, sent, refreshed } = createFakePaseo({
+    "root-owner": { id: "root-owner", status: "idle" },
+    "child-resume": { id: "child-resume", status: "idle" },
+  });
+
+  owners.set(60, "root-owner", { resumeAgentId: "child-resume" });
+  const first = await resumer.resume(60, "live_screen_done", paseo);
+  assert.deepEqual(first, { resumed: true, agentId: "child-resume" });
+  assert.deepEqual(sent.map((entry) => entry.agentId), ["child-resume"]);
+  assert.deepEqual(refreshed, ["child-resume"]);
+
+  // A structured record without resumeAgentId falls back to its owner.
+  writeFileSync(join(dir, "owners.json"), JSON.stringify({
+    61: { ownerAgentId: "root-owner" },
+  }));
+  const fallback = await resumer.resume(61, "inline_quick_fill", paseo);
+  assert.deepEqual(fallback, { resumed: true, agentId: "root-owner" });
+  assert.equal(sent[1].agentId, "root-owner");
+  assert.equal(sent[1].text.includes("#61"), true);
+});
+
+test("createAgentResumer returns archived without contacting paseo and resumes the owner after subagent archive fallback", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-resume-archive-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owners = createSpaceOwnerStore({ filePath: join(dir, "owners.json") });
+  const settings = () => EgoMobileSettingsSchema.parse({ autoResumeAgent: true });
+  const resumer = createAgentResumer({ owners, settings, now: () => 200_000 });
+  const { paseo, sent, refreshed } = createFakePaseo({
+    "owner-archived": { id: "owner-archived", status: "idle" },
+    "owner-live": { id: "owner-live", status: "idle" },
+    "child-archived": { id: "child-archived", status: "idle" },
+  });
+
+  owners.set(70, "owner-archived");
+  owners.archiveAgent("owner-archived");
+  const archived = await resumer.resume(70, "live_screen_done", paseo);
+  assert.deepEqual(archived, { resumed: false, agentId: "owner-archived", reason: "archived" });
+  assert.equal(sent.length, 0);
+  assert.equal(refreshed.length, 0);
+
+  // Archiving the resume subagent falls back resumeAgentId to the owner.
+  owners.set(71, "owner-live", { resumeAgentId: "child-archived" });
+  owners.archiveAgent("child-archived");
+  assert.equal(owners.getResumeAgentId(71), "owner-live");
+  const fallback = await resumer.resume(71, "inline_quick_fill", paseo);
+  assert.deepEqual(fallback, { resumed: true, agentId: "owner-live" });
+  assert.deepEqual(sent.map((entry) => entry.agentId), ["owner-live"]);
+  assert.deepEqual(refreshed, ["owner-live"]);
+});
+
+test("createAgentResumer fails closed on corrupt or unreadable owner metadata and recovers after repair", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-resume-corrupt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "owners.json");
+  const owners = createSpaceOwnerStore({ filePath });
+  const settings = () => EgoMobileSettingsSchema.parse({ autoResumeAgent: true });
+  const resumer = createAgentResumer({ owners, settings, now: () => 300_000 });
+  const { paseo, sent, refreshed } = createFakePaseo({
+    "agent-corrupt": { id: "agent-corrupt", status: "idle" },
+    "agent-recovered": { id: "agent-recovered", status: "idle" },
+  });
+
+  owners.set(90, "agent-corrupt");
+  writeFileSync(filePath, "{");
+  assert.deepEqual(await resumer.resume(90, "live_screen_done", paseo), {
+    resumed: false, agentId: null, reason: "metadata_unavailable",
+  });
+  assert.equal(sent.length, 0);
+  assert.equal(refreshed.length, 0);
+
+  // A read failure (path replaced by a directory) also blocks resume.
+  writeFileSync(filePath, '{"90":"agent-corrupt"}');
+  owners.syncFromDisk();
+  rmSync(filePath);
+  mkdirSync(filePath);
+  assert.deepEqual(await resumer.resume(90, "inline_quick_fill", paseo), {
+    resumed: false, agentId: null, reason: "metadata_unavailable",
+  });
+  assert.equal(sent.length, 0);
+  assert.equal(refreshed.length, 0);
+
+  rmSync(filePath, { recursive: true, force: true });
+  writeFileSync(filePath, '{"90":"agent-recovered"}');
+  assert.deepEqual(await resumer.resume(90, "live_screen_done", paseo), {
+    resumed: true, agentId: "agent-recovered",
+  });
+  assert.deepEqual(sent.map((entry) => entry.agentId), ["agent-recovered"]);
+});
+
+test("createAgentResumer re-verifies ownership immediately before send and aborts stale targets", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ego-resume-rebind-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "owners.json");
+  const owners = createSpaceOwnerStore({ filePath });
+  const settings = () => EgoMobileSettingsSchema.parse({ autoResumeAgent: true });
+  const resumer = createAgentResumer({ owners, settings, now: () => 400_000 });
+
+  // Rebound to another agent during the status refresh.
+  let mutateOnRefresh: (() => void) | null = null;
+  const rebound = createFakePaseo(
+    {
+      "owner-old": { id: "owner-old", status: "idle" },
+      "owner-new": { id: "owner-new", status: "idle" },
+      "child-new": { id: "child-new", status: "idle" },
+    },
+    { onRefresh: () => { mutateOnRefresh?.(); } },
+  );
+  owners.set(91, "owner-old");
+  mutateOnRefresh = () => {
+    owners.set(91, "owner-new", { resumeAgentId: "child-new" });
+  };
+  assert.deepEqual(await resumer.resume(91, "live_screen_done", rebound.paseo), {
+    resumed: false, agentId: "owner-old", reason: "ownership_changed",
+  });
+  assert.equal(rebound.sent.length, 0);
+  mutateOnRefresh = null;
+  assert.deepEqual(await resumer.resume(91, "live_screen_done", rebound.paseo), {
+    resumed: true, agentId: "child-new",
+  });
+  assert.deepEqual(rebound.sent.map((entry) => entry.agentId), ["child-new"]);
+
+  // Archived during the status refresh.
+  const archived = createFakePaseo(
+    { "owner-archive": { id: "owner-archive", status: "idle" } },
+    { onRefresh: () => { owners.archiveAgent("owner-archive"); } },
+  );
+  owners.set(92, "owner-archive");
+  assert.deepEqual(await resumer.resume(92, "inline_quick_fill", archived.paseo), {
+    resumed: false, agentId: "owner-archive", reason: "archived",
+  });
+  assert.equal(archived.sent.length, 0);
+
+  // Root owner changed while the same subagent remains the resume target.
+  const ownerChanged = createFakePaseo(
+    {
+      "child-shared": { id: "child-shared", status: "idle" },
+      "root-second": { id: "root-second", status: "idle" },
+    },
+    { onRefresh: () => { owners.set(94, "root-second", { resumeAgentId: "child-shared" }); } },
+  );
+  owners.set(94, "root-first", { resumeAgentId: "child-shared" });
+  assert.deepEqual(await resumer.resume(94, "live_screen_done", ownerChanged.paseo), {
+    resumed: false, agentId: "child-shared", reason: "ownership_changed",
+  });
+  assert.equal(ownerChanged.sent.length, 0);
+
+  // Resume target changed while the root owner stays the same.
+  const resumeChanged = createFakePaseo(
+    {
+      "child-first": { id: "child-first", status: "idle" },
+      "child-second": { id: "child-second", status: "idle" },
+    },
+    { onRefresh: () => { owners.set(95, "root-stable", { resumeAgentId: "child-second" }); } },
+  );
+  owners.set(95, "root-stable", { resumeAgentId: "child-first" });
+  assert.deepEqual(await resumer.resume(95, "live_screen_done", resumeChanged.paseo), {
+    resumed: false, agentId: "child-first", reason: "ownership_changed",
+  });
+  assert.equal(resumeChanged.sent.length, 0);
+
+  // Corrupted metadata during the status refresh.
+  const corrupting = createFakePaseo(
+    { "owner-corrupt": { id: "owner-corrupt", status: "idle" } },
+    { onRefresh: () => { writeFileSync(filePath, "{"); } },
+  );
+  owners.set(93, "owner-corrupt");
+  assert.deepEqual(await resumer.resume(93, "live_screen_done", corrupting.paseo), {
+    resumed: false, agentId: "owner-corrupt", reason: "metadata_unavailable",
+  });
+  assert.equal(corrupting.sent.length, 0);
 });

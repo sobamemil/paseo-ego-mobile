@@ -12,7 +12,12 @@ import ko from "../client/locales/ko.json";
 import {
   applyFocus,
   initialDrawer,
+  isSameBannerTarget,
   keyboardTypes,
+  reconcileAutoFocusedSpaces,
+  resolveEffectiveDisplayMode,
+  resolveGatedDisplayMode,
+  resolveRetainedBannerSpace,
   resolveShowUnassignedBanner,
   selectBannerSpace,
   shouldSuppressUtilityBlur,
@@ -23,6 +28,7 @@ import {
   EgoSummaryEventSchema,
   egoInputRpc,
   normalizeNavigationUrl,
+  type EgoSummaryEvent,
 } from "../shared/contracts";
 import { createDirectInputQueue } from "../shared/direct-input";
 import { DEFAULT_SEARCH_ENGINE_URL, isValidSearchEngineUrl } from "../shared/settings";
@@ -244,4 +250,278 @@ test("inline paste textDelta flushes pending deltas first and preserves exact wh
 
   resolvers.shift()!(true);
   assert.equal(await queue.flush(), true);
+});
+
+test("banner selection excludes archived and unknown ownerStatus from both owned and unassigned paths", () => {
+  const summary = EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: 4,
+    totalSpaces: 4,
+    waitingSpaces: [
+      { id: 20, ownerAgentId: "agent-1", ownerStatus: "archived", name: "Archived", recentTabTitles: [] },
+      { id: 21, ownerAgentId: "agent-1", ownerStatus: "unknown", name: "Unknown", recentTabTitles: [] },
+      { id: 22, ownerAgentId: null, ownerStatus: "unassigned", name: "Open", recentTabTitles: [] },
+      { id: 23, ownerAgentId: null, ownerStatus: "archived", name: "Hidden", recentTabTitles: [] },
+    ],
+  });
+  assert.equal(selectBannerSpace(summary, "agent-1"), null);
+  assert.equal(selectBannerSpace(summary, "agent-1", { showUnassigned: true })?.id, 22);
+  assert.equal(selectBannerSpace({ ...summary, waitingSpaces: [summary.waitingSpaces[0], summary.waitingSpaces[2]] }, "agent-1"), null);
+  assert.equal(selectBannerSpace({ ...summary, waitingSpaces: [summary.waitingSpaces[0], summary.waitingSpaces[2]] }, "agent-1", { showUnassigned: true })?.id, 22);
+  // An unassigned fallback must be explicitly unassigned (unknown and archived are rejected).
+  const fallbackOnly = { ...summary, waitingSpaces: [summary.waitingSpaces[1], summary.waitingSpaces[3]] };
+  assert.equal(selectBannerSpace(fallbackOnly, "agent-1", { showUnassigned: true }), null);
+  const ownedUnknown = { ...summary, waitingSpaces: [summary.waitingSpaces[1]] };
+  assert.equal(selectBannerSpace(ownedUnknown, "agent-1", { showUnassigned: true }), null);
+});
+
+test("resolveEffectiveDisplayMode maps auto per runtime and preserves explicit modes", () => {
+  assert.equal(resolveEffectiveDisplayMode("auto", "native_mobile"), "mobile_stream");
+  assert.equal(resolveEffectiveDisplayMode("auto", "mobile_web"), "mobile_stream");
+  assert.equal(resolveEffectiveDisplayMode("auto", "desktop_electron"), "desktop_app");
+  assert.equal(resolveEffectiveDisplayMode("auto", "desktop_web"), "desktop_app");
+  const runtimes = ["native_mobile", "mobile_web", "desktop_electron", "desktop_web"] as const;
+  for (const mode of ["desktop_app", "mobile_stream", "hidden"] as const) {
+    for (const runtime of runtimes) {
+      assert.equal(resolveEffectiveDisplayMode(mode, runtime), mode, `${mode} on ${runtime}`);
+    }
+  }
+});
+
+test("resolveGatedDisplayMode fails closed until device settings are ready", () => {
+  for (const status of ["loading", "error", "uninitialized"]) {
+    for (const mode of ["auto", "desktop_app", "mobile_stream", "hidden"] as const) {
+      for (const runtime of ["native_mobile", "desktop_web"] as const) {
+        assert.equal(resolveGatedDisplayMode(status, mode, runtime), null, `${status}/${mode}/${runtime}`);
+      }
+    }
+  }
+  assert.equal(resolveGatedDisplayMode("ready", undefined, "desktop_web"), null);
+  assert.equal(resolveGatedDisplayMode("ready", "hidden", "desktop_web"), "hidden");
+  assert.equal(resolveGatedDisplayMode("ready", "desktop_app", "mobile_web"), "desktop_app");
+  assert.equal(resolveGatedDisplayMode("ready", "mobile_stream", "desktop_electron"), "mobile_stream");
+  assert.equal(resolveGatedDisplayMode("ready", "auto", "mobile_web"), "mobile_stream");
+  assert.equal(resolveGatedDisplayMode("ready", "auto", "native_mobile"), "mobile_stream");
+  assert.equal(resolveGatedDisplayMode("ready", "auto", "desktop_web"), "desktop_app");
+  assert.equal(resolveGatedDisplayMode("ready", "auto", "desktop_electron"), "desktop_app");
+});
+
+test("isSameBannerTarget rejects switched chat agents and waiting spaces", () => {
+  const current = { agentId: "agent-a", spaceId: 10 };
+  assert.equal(isSameBannerTarget(current, { agentId: "agent-a", spaceId: 10 }), true);
+  assert.equal(isSameBannerTarget(current, { agentId: "agent-b", spaceId: 10 }), false);
+  assert.equal(isSameBannerTarget(current, { agentId: "agent-a", spaceId: 11 }), false);
+  assert.equal(isSameBannerTarget(current, { agentId: "agent-b", spaceId: 11 }), false);
+  assert.equal(isSameBannerTarget({ agentId: "agent-a", spaceId: null }, { agentId: "agent-a", spaceId: 10 }), false);
+  assert.equal(isSameBannerTarget({ agentId: "agent-a", spaceId: null }, { agentId: "agent-a", spaceId: null }), true);
+});
+
+test("retained banner space stays bound to the active session and current ownership", () => {
+  const space = {
+    id: 40,
+    name: "Owned",
+    recentTabTitles: [],
+    ownerAgentId: "agent-a",
+    ownerStatus: "owned" as const,
+  };
+  const retained = { agentId: "agent-a", space };
+  const summary = EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: 1,
+    totalSpaces: 1,
+    waitingSpaces: [space],
+  });
+  assert.equal(resolveRetainedBannerSpace(retained, "agent-a", summary)?.id, 40);
+  assert.equal(resolveRetainedBannerSpace(retained, "agent-b", summary), null);
+  assert.equal(resolveRetainedBannerSpace(null, "agent-a", summary), null);
+  // Transiently unavailable summaries do not discard the retained space for the same session.
+  assert.equal(
+    resolveRetainedBannerSpace(retained, "agent-a", { ...summary, available: false })?.id,
+    40,
+  );
+  // Ownership moves away from the chat agent or becomes archived/unknown.
+  for (const moved of [
+    { ownerAgentId: "agent-b", ownerStatus: "owned" as const },
+    { ownerAgentId: null, ownerStatus: "unassigned" as const },
+    { ownerAgentId: null, ownerStatus: "owned" as const },
+    { ownerAgentId: "agent-a", ownerStatus: "archived" as const },
+    { ownerAgentId: "agent-a", ownerStatus: "unknown" as const },
+  ]) {
+    const changed = EgoSummaryEventSchema.parse({
+      type: "summary",
+      available: true,
+      waitingCount: 1,
+      totalSpaces: 1,
+      waitingSpaces: [{ ...space, ...moved }],
+    });
+    assert.equal(
+      resolveRetainedBannerSpace(retained, "agent-a", changed),
+      null,
+      `${moved.ownerStatus}:${String(moved.ownerAgentId)}`,
+    );
+  }
+  // Unassigned retention survives while still unassigned, but not after another agent claims it.
+  const unassignedSpace = { ...space, ownerAgentId: null, ownerStatus: "unassigned" as const };
+  const unassignedRetained = { agentId: "agent-a", space: unassignedSpace };
+  const unassignedSummary = EgoSummaryEventSchema.parse({
+    ...summary,
+    waitingSpaces: [unassignedSpace],
+  });
+  assert.equal(
+    resolveRetainedBannerSpace(unassignedRetained, "agent-a", unassignedSummary)?.id,
+    40,
+  );
+  const claimedSummary = EgoSummaryEventSchema.parse({
+    ...summary,
+    waitingSpaces: [{ ...unassignedSpace, ownerAgentId: "agent-b", ownerStatus: "owned" }],
+  });
+  assert.equal(resolveRetainedBannerSpace(unassignedRetained, "agent-a", claimedSummary), null);
+  const adoptedSummary = EgoSummaryEventSchema.parse({
+    ...summary,
+    waitingSpaces: [{ ...unassignedSpace, ownerAgentId: "agent-a", ownerStatus: "owned" }],
+  });
+  assert.equal(resolveRetainedBannerSpace(unassignedRetained, "agent-a", adoptedSummary)?.id, 40);
+});
+
+test("retained banner space is discarded when waiting exits and summary.spaces ownership changes", () => {
+  const space = {
+    id: 41,
+    name: "Owned",
+    recentTabTitles: [],
+    ownerAgentId: "agent-a",
+    ownerStatus: "owned" as const,
+  };
+  const retained = { agentId: "agent-a", space };
+  const summaryBase = {
+    type: "summary" as const,
+    available: true,
+    waitingCount: 0,
+    totalSpaces: 1,
+    waitingSpaces: [],
+  };
+  const sameOwner = EgoSummaryEventSchema.parse({
+    ...summaryBase,
+    spaces: [{
+      id: 41,
+      name: "Owned",
+      ownership: "agentDelegatedToUser",
+      recentTabTitles: [],
+      ownerAgentId: "agent-a",
+      ownerStatus: "owned",
+    }],
+  });
+  assert.equal(resolveRetainedBannerSpace(retained, "agent-a", sameOwner)?.id, 41);
+
+  const moved = EgoSummaryEventSchema.parse({
+    ...summaryBase,
+    spaces: [{
+      id: 41,
+      name: "Owned",
+      ownership: "agent",
+      recentTabTitles: [],
+      ownerAgentId: "agent-b",
+      ownerStatus: "owned",
+    }],
+  });
+  assert.equal(resolveRetainedBannerSpace(retained, "agent-a", moved), null);
+
+  for (const ownerStatus of ["archived", "unknown"] as const) {
+    const discarded = EgoSummaryEventSchema.parse({
+      ...summaryBase,
+      spaces: [{
+        id: 41,
+        name: "Owned",
+        ownership: "agent",
+        recentTabTitles: [],
+        ownerAgentId: null,
+        ownerStatus,
+      }],
+    });
+    assert.equal(
+      resolveRetainedBannerSpace(retained, "agent-a", discarded),
+      null,
+      ownerStatus,
+    );
+  }
+});
+
+test("reconcileAutoFocusedSpaces keeps dedupe across reconnects and clears only explicitly exited spaces", () => {
+  const summaryFor = (ids: readonly number[]): EgoSummaryEvent => EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: ids.length,
+    totalSpaces: ids.length,
+    waitingSpaces: ids.map((id) => ({
+      id,
+      name: `Space ${id}`,
+      ownerAgentId: "agent-a",
+      ownerStatus: "owned",
+      recentTabTitles: [],
+    })),
+  });
+  const offline = EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: false,
+    waitingCount: 0,
+    totalSpaces: 0,
+    waitingSpaces: [],
+  });
+  const focused: ReadonlySet<number> = new Set([30]);
+  const empty: ReadonlySet<number> = new Set();
+
+  // Reconnect / transient undefined / unavailable summaries never reset dedupe.
+  assert.equal(reconcileAutoFocusedSpaces(null, focused), focused);
+  assert.equal(reconcileAutoFocusedSpaces(undefined, focused), focused);
+  assert.equal(reconcileAutoFocusedSpaces(offline, focused), focused);
+  assert.equal(reconcileAutoFocusedSpaces(summaryFor([30, 31]), focused), focused);
+  assert.equal(reconcileAutoFocusedSpaces(summaryFor([31]), empty), empty);
+
+  // Explicit fresh summary without an auto-focused space removes only that ID.
+  const withoutThirty = reconcileAutoFocusedSpaces(summaryFor([31]), new Set([30, 31]));
+  assert.deepEqual([...withoutThirty], [31]);
+  assert.deepEqual([...reconcileAutoFocusedSpaces(summaryFor([32]), focused)], []);
+
+  // Exit-and-reenter clears the ID so a later waiting summary can auto-focus it again.
+  let autoFocused: ReadonlySet<number> = reconcileAutoFocusedSpaces(summaryFor([30]), focused);
+  assert.equal(autoFocused.has(30), true);
+  autoFocused = reconcileAutoFocusedSpaces(summaryFor([31]), autoFocused);
+  assert.deepEqual([...autoFocused], []);
+  autoFocused = new Set([...autoFocused, 30]);
+  assert.deepEqual([...autoFocused], [30]);
+});
+
+test("auto-focus dedupe does not reopen spaces after waiting order changes", () => {
+  const summaryFor = (ids: readonly number[]): EgoSummaryEvent => EgoSummaryEventSchema.parse({
+    type: "summary",
+    available: true,
+    waitingCount: ids.length,
+    totalSpaces: ids.length,
+    waitingSpaces: ids.map((id) => ({
+      id,
+      name: `Space ${id}`,
+      ownerAgentId: "agent-a",
+      ownerStatus: "owned",
+      recentTabTitles: [],
+    })),
+  });
+  const openCalls: number[] = [];
+  let autoFocused: ReadonlySet<number> = new Set();
+  const applySummary = (summary: EgoSummaryEvent) => {
+    autoFocused = reconcileAutoFocusedSpaces(summary, autoFocused);
+    const selected = selectBannerSpace(summary, "agent-a");
+    if (!selected || autoFocused.has(selected.id)) {
+      return;
+    }
+    autoFocused = new Set([...autoFocused, selected.id]);
+    openCalls.push(selected.id);
+  };
+
+  applySummary(summaryFor([1, 2]));
+  applySummary(summaryFor([2, 1]));
+  applySummary(summaryFor([1, 2]));
+
+  assert.deepEqual(openCalls, [1, 2]);
+  assert.deepEqual([...autoFocused].sort((a, b) => a - b), [1, 2]);
 });

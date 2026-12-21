@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_SEARCH_ENGINE_URL,
+  DeviceDisplayModeSchema,
+  EgoMobileDeviceSettingsSchema,
   EgoMobileSettingsSchema,
+  egoMobileDeviceSettings,
   egoMobileSettings,
   QUALITY_MAP,
 } from "../shared/settings";
@@ -20,9 +23,34 @@ test("is host-scoped with safe defaults", () => {
     idleReleaseSeconds: 120,
     enableAgentBindingHook: true,
     autoResumeAgent: true,
-    showUnassignedBanner: true,
+    showUnassignedBanner: false,
     searchEngineUrl: DEFAULT_SEARCH_ENGINE_URL,
   });
+});
+
+test("device display settings are device-scoped with safe auto defaults", () => {
+  assert.equal(egoMobileDeviceSettings.id, "ego-mobile-device");
+  assert.equal(egoMobileDeviceSettings.scope, "device");
+  assert.equal(egoMobileDeviceSettings.version, 1);
+  assert.equal(egoMobileDeviceSettings.schema, EgoMobileDeviceSettingsSchema);
+  assert.deepEqual(EgoMobileDeviceSettingsSchema.parse({}), {
+    displayMode: "auto",
+    autoFocusDesktopApp: true,
+  });
+  assert.deepEqual(EgoMobileDeviceSettingsSchema.parse({ displayMode: "hidden", autoFocusDesktopApp: false }), {
+    displayMode: "hidden",
+    autoFocusDesktopApp: false,
+  });
+});
+
+test("device display settings accept every explicit mode and reject invalid values", () => {
+  for (const mode of ["auto", "desktop_app", "mobile_stream", "hidden"] as const) {
+    assert.equal(DeviceDisplayModeSchema.parse(mode), mode);
+    assert.equal(EgoMobileDeviceSettingsSchema.parse({ displayMode: mode }).displayMode, mode);
+  }
+  assert.equal(EgoMobileDeviceSettingsSchema.safeParse({ displayMode: "desktop" }).success, false);
+  assert.equal(EgoMobileDeviceSettingsSchema.safeParse({ displayMode: "stream" }).success, false);
+  assert.equal(EgoMobileDeviceSettingsSchema.safeParse({ displayMode: "auto", autoFocusDesktopApp: "yes" }).success, false);
 });
 
 test("accepts supported formats, qualities and bounds", () => {
