@@ -10,6 +10,7 @@ import {
   EgoTaskSpaceSchema,
   MAX_CAPTCHA_IMAGE_BASE64_LENGTH,
   egoEmulationRpc,
+  egoWindowOpenRpc,
   egoFormInspectRpc,
   egoFormRefreshCaptchaRpc,
   egoFormSubmitRpc,
@@ -152,7 +153,31 @@ test("stream and summary events parse their documented shapes", () => {
     waitingSpaces: [{ id: 3, name: "demo", recentTabTitles: ["Doc"] }],
   });
   assert.equal(summary.waitingCount, 1);
+  assert.equal(summary.waitingSpaces[0].ownerStatus, "unassigned");
+  assert.equal(summary.waitingSpaces[0].ownerAgentId, undefined);
   assert.deepEqual(summary.spaces, []);
+  for (const ownerStatus of ["owned", "unassigned", "archived", "unknown"] as const) {
+    assert.equal(
+      EgoSummaryEventSchema.parse({
+        type: "summary",
+        available: true,
+        waitingCount: 1,
+        totalSpaces: 1,
+        waitingSpaces: [{ id: 1, name: "demo", recentTabTitles: [], ownerStatus }],
+      }).waitingSpaces[0].ownerStatus,
+      ownerStatus,
+    );
+  }
+  assert.equal(
+    EgoSummaryEventSchema.safeParse({
+      type: "summary",
+      available: true,
+      waitingCount: 1,
+      totalSpaces: 1,
+      waitingSpaces: [{ id: 1, name: "demo", recentTabTitles: [], ownerStatus: "stale" }],
+    }).success,
+    false,
+  );
   const summaryWithSpaces = EgoSummaryEventSchema.parse({
     type: "summary",
     available: true,
@@ -411,4 +436,18 @@ test("captcha image schema enforces allowed raster MIME types, dimensions, and b
     egoFormRefreshCaptchaRpc.output.safeParse({ ok: true, form: null, reason: "form_changed" }).success,
     true,
   );
+});
+
+test("egoWindowOpenRpc validates optional spaceId and window result shape", () => {
+  assert.equal(egoWindowOpenRpc.name, "ego.window.open");
+  assert.equal(egoWindowOpenRpc.input.safeParse({}).success, true);
+  const parsed = egoWindowOpenRpc.input.parse({ spaceId: 7 });
+  assert.equal(parsed.spaceId, 7);
+  assert.equal(egoWindowOpenRpc.input.safeParse({ spaceId: 0 }).success, true);
+  assert.equal(egoWindowOpenRpc.input.parse({ spaceId: 0 }).spaceId, 0);
+  assert.equal(egoWindowOpenRpc.input.safeParse({ spaceId: -3 }).success, false);
+  assert.equal(egoWindowOpenRpc.input.safeParse({ spaceId: 1.5 }).success, false);
+  assert.equal(egoWindowOpenRpc.output.safeParse({ ok: true }).success, true);
+  assert.equal(egoWindowOpenRpc.output.safeParse({ ok: false, reason: "unsupported_platform" }).success, true);
+  assert.equal(egoWindowOpenRpc.output.safeParse({ ok: "yes" }).success, false);
 });

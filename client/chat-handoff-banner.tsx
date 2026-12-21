@@ -4,17 +4,21 @@ import {
   useRpc, useSettings, useSubscription, useTranslation, type PluginChatFooterItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { hostnameFrom, resolveShowUnassignedBanner, selectBannerSpace } from "../shared/browser";
+import {
+  hostnameFrom, isSameBannerTarget, reconcileAutoFocusedSpaces, resolveGatedDisplayMode,
+  resolveRetainedBannerSpace, resolveShowUnassignedBanner, selectBannerSpace,
+  type RetainedBannerSpace,
+} from "../shared/browser";
 import {
   egoFormInspectRpc, egoFormRefreshCaptchaRpc, egoFormSubmitRpc, egoSummarySubscription,
+  egoWindowOpenRpc,
   type EgoFormSnapshot, type EgoSummaryEvent,
 } from "../shared/contracts";
 import { isQuickFillAvailable, resolveInlineFormSubmit } from "../shared/hybrid";
-import { egoMobileSettings } from "../shared/settings";
+import { egoMobileDeviceSettings, egoMobileSettings } from "../shared/settings";
 import { messages } from "./messages";
 import { QuickFillCard, type QuickFillRefreshResult, type QuickFillSubmitResult } from "./quick-fill-card";
-
-type BannerSpace = NonNullable<ReturnType<typeof selectBannerSpace>>;
+import { detectClientRuntime, isWebDocumentFocused } from "./web";
 
 interface InspectedSpace {
   readonly spaceId: number;
@@ -34,10 +38,11 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   const inspectForm = useRpc(egoFormInspectRpc);
   const refreshCaptcha = useRpc(egoFormRefreshCaptchaRpc);
   const submitForm = useRpc(egoFormSubmitRpc);
+  const openWindow = useRpc(egoWindowOpenRpc);
 
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
   const [inspected, setInspected] = useState<InspectedSpace | null>(null);
-  const [retainedSpace, setRetainedSpace] = useState<BannerSpace | null>(null);
+  const [retainedSpace, setRetainedSpace] = useState<RetainedBannerSpace | null>(null);
   const [completedSpaceId, setCompletedSpaceId] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [refreshingCaptcha, setRefreshingCaptcha] = useState(false);
@@ -47,6 +52,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   const submitSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const activeAgentRef = useRef(agentId);
+  const activeSpaceRef = useRef<number | null>(null);
   activeAgentRef.current = agentId;
   useEffect(() => {
     unmountedRef.current = false;
@@ -65,17 +71,40 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   }, [agentId]);
 
   const settingsState = useSettings(egoMobileSettings);
+  const deviceSettingsState = useSettings(egoMobileDeviceSettings);
   const showUnassignedBanner = resolveShowUnassignedBanner(
     settingsState.status,
     settingsState.status === "ready" ? settingsState.values.showUnassignedBanner : undefined,
   );
+  const configuredDisplayMode = deviceSettingsState.status === "ready"
+    ? deviceSettingsState.values.displayMode
+    : undefined;
+  const effectiveMode = resolveGatedDisplayMode(
+    deviceSettingsState.status,
+    configuredDisplayMode,
+    detectClientRuntime(),
+  );
+  const autoFocusDesktopApp = deviceSettingsState.status === "ready"
+    && deviceSettingsState.values.autoFocusDesktopApp;
   const subscription = useSubscription(egoSummarySubscription, {}, setSummary);
   const liveSpace = subscription.status === "live"
     ? selectBannerSpace(summary, agentId, { showUnassigned: showUnassignedBanner })
     : null;
   const visibleLiveSpace = liveSpace && liveSpace.id !== completedSpaceId ? liveSpace : null;
-  const space = retainedSpace && retainedSpace.id !== completedSpaceId ? retainedSpace : visibleLiveSpace;
+  const activeRetainedSpace = resolveRetainedBannerSpace(retainedSpace, agentId, summary);
+  const space = activeRetainedSpace && activeRetainedSpace.id !== completedSpaceId
+    ? activeRetainedSpace
+    : visibleLiveSpace;
   const spaceId = space?.id ?? null;
+  activeSpaceRef.current = spaceId;
+  const autoFocusedSpaceIdsRef = useRef<ReadonlySet<number>>(new Set());
+
+  function isCurrentBannerTarget(targetAgentId: string, targetSpaceId: number): boolean {
+    return !unmountedRef.current && isSameBannerTarget(
+      { agentId: activeAgentRef.current, spaceId: activeSpaceRef.current },
+      { agentId: targetAgentId, spaceId: targetSpaceId },
+    );
+  }
 
   useEffect(() => {
     if (completedSpaceId !== null && liveSpace?.id !== completedSpaceId) {
@@ -84,8 +113,14 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
   }, [completedSpaceId, liveSpace?.id]);
 
   useEffect(() => {
-    if (!retainedSpace || submitting || refreshingCaptcha) { return; }
-    if (visibleLiveSpace?.id === retainedSpace.id) {
+    if (retainedSpace && activeRetainedSpace === null) {
+      setRetainedSpace(null);
+    }
+  }, [activeRetainedSpace, retainedSpace]);
+
+  useEffect(() => {
+    if (!activeRetainedSpace || submitting || refreshingCaptcha) { return; }
+    if (visibleLiveSpace?.id === activeRetainedSpace.id) {
       setRetainedSpace(null);
       return;
     }
@@ -93,10 +128,28 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
       setRetainedSpace(null);
     }, RETAINED_SPACE_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [refreshingCaptcha, retainedSpace, submitting, visibleLiveSpace?.id]);
+  }, [activeRetainedSpace, refreshingCaptcha, submitting, visibleLiveSpace?.id]);
 
   useEffect(() => {
-    if (spaceId === null) {
+    autoFocusedSpaceIdsRef.current = reconcileAutoFocusedSpaces(
+      summary,
+      autoFocusedSpaceIdsRef.current,
+    );
+  }, [summary]);
+
+  useEffect(() => {
+    if (effectiveMode !== "desktop_app" || !autoFocusDesktopApp) {
+      return;
+    }
+    if (spaceId === null || autoFocusedSpaceIdsRef.current.has(spaceId) || !isWebDocumentFocused()) {
+      return;
+    }
+    autoFocusedSpaceIdsRef.current = new Set([...autoFocusedSpaceIdsRef.current, spaceId]);
+    void openWindow({ spaceId }).catch(() => {});
+  }, [autoFocusDesktopApp, effectiveMode, openWindow, spaceId]);
+
+  useEffect(() => {
+    if (spaceId === null || effectiveMode !== "mobile_stream") {
       setInspected(null);
       setUpdatedNoticeSignature(null);
       return;
@@ -105,7 +158,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     setInspected((previous) => (previous?.spaceId === spaceId ? previous : null));
     setUpdatedNoticeSignature(null);
     void inspectForm({ spaceId }).then((result) => {
-      if (cancelled || unmountedRef.current) { return; }
+      if (cancelled || !isCurrentBannerTarget(agentId, spaceId)) { return; }
       setInspected({
         spaceId,
         targetId: result.targetId ?? null,
@@ -114,19 +167,39 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
         title: result.title ?? "",
       });
     }).catch(() => {
-      if (cancelled || unmountedRef.current) { return; }
+      if (cancelled || !isCurrentBannerTarget(agentId, spaceId)) { return; }
       setInspected({ spaceId, targetId: null, form: null, url: "", title: "" });
     });
     return () => { cancelled = true; };
-  }, [agentId, inspectForm, spaceId]);
+  }, [agentId, effectiveMode, inspectForm, spaceId]);
 
-  if (!space) { return null; }
+  if (!space || effectiveMode === null || effectiveMode === "hidden") { return null; }
 
   const activeInspection = inspected && inspected.spaceId === space.id ? inspected : null;
   const openLiveScreen = () => openScreen({
     screenId: "browser",
     params: { spaceId: String(space.id), mode: "liveScreen", openToken: `${Date.now()}-${++nextOpenToken}` },
   });
+
+  const desktopSpaceId = space.id;
+
+  async function handleOpenDesktop(): Promise<void> {
+    const targetAgentId = agentId;
+    const targetSpaceId = desktopSpaceId;
+    try {
+      const result = await openWindow({ spaceId: targetSpaceId });
+      if (!isCurrentBannerTarget(targetAgentId, targetSpaceId)) { return; }
+      if (!result.ok) {
+        const message = result.reason ? t("desktopOpenFailedReason", { reason: result.reason }) : t("desktopOpenFailed");
+        toast.error(message);
+        openLiveScreen();
+      }
+    } catch {
+      if (!isCurrentBannerTarget(targetAgentId, targetSpaceId)) { return; }
+      toast.error(t("desktopOpenFailed"));
+      openLiveScreen();
+    }
+  }
 
   async function handleInlineSubmit(values: Array<{ id: string; value: string }>): Promise<QuickFillSubmitResult> {
     if (!space || !activeInspection || !activeInspection.form || !activeInspection.targetId) {
@@ -138,7 +211,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     const currentForm = activeInspection.form;
     const submitSeq = ++submitSeqRef.current;
     setSubmitting(true);
-    setRetainedSpace(targetSpace);
+    setRetainedSpace({ agentId: targetAgentId, space: targetSpace });
     try {
       const result = await submitForm({
         spaceId: targetSpace.id,
@@ -149,8 +222,8 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
         mode: "inline",
       });
       const resolution = resolveInlineFormSubmit(currentForm, result);
-      const isSameAgent = !unmountedRef.current && activeAgentRef.current === targetAgentId;
-      if (isSameAgent) {
+      const isSameTarget = isCurrentBannerTarget(targetAgentId, targetSpace.id);
+      if (isSameTarget) {
         if (resolution.completed) {
           setCompletedSpaceId(targetSpace.id);
           setInspected(null);
@@ -172,7 +245,11 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
             toast.show(t("formUpdated"), { variant: "info" });
           }
         }
-      } else if (!unmountedRef.current && resolution.completed) {
+      } else if (
+        resolution.completed
+        && !unmountedRef.current
+        && activeAgentRef.current === targetAgentId
+      ) {
         toast.show(t("signedIn"), { variant: "success" });
       }
       return result;
@@ -195,7 +272,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     const currentForm = activeInspection.form;
     const refreshSeq = ++refreshSeqRef.current;
     setRefreshingCaptcha(true);
-    setRetainedSpace(targetSpace);
+    setRetainedSpace({ agentId: targetAgentId, space: targetSpace });
     try {
       const result = await refreshCaptcha({
         spaceId: targetSpace.id,
@@ -203,8 +280,8 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
         signature: currentForm.signature,
         mode: "inline",
       });
-      const isSameAgent = !unmountedRef.current && activeAgentRef.current === targetAgentId;
-      if (isSameAgent && (result.ok || result.reason === "form_changed")) {
+      const isSameTarget = isCurrentBannerTarget(targetAgentId, targetSpace.id);
+      if (isSameTarget && (result.ok || result.reason === "form_changed")) {
         setInspected((previous) => (
           previous && previous.spaceId === targetSpace.id
             ? {
@@ -231,6 +308,54 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     }
   }
 
+  const colors = theme.colors;
+
+  if (effectiveMode === "desktop_app") {
+    const desktopLabel = space.name || t("title");
+    return (
+      <View style={{
+        flexDirection: "row", alignItems: "center", gap: 10, marginHorizontal: 8, marginVertical: 6,
+        padding: 10, paddingLeft: 14, borderRadius: 12,
+        backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1,
+      }}>
+        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.statusWarning }} />
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+            {desktopLabel}
+          </Text>
+          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            {t("waiting")}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("openDesktopApp") + " " + desktopLabel}
+          onPress={() => { void handleOpenDesktop(); }}
+          style={({ pressed }) => ({
+            minHeight: 36, paddingHorizontal: 14, borderRadius: 18,
+            backgroundColor: colors.accent, justifyContent: "center", opacity: pressed ? 0.8 : 1,
+          })}
+        >
+          <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+            {t("openDesktopApp")}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("remoteView") + " " + desktopLabel}
+          onPress={openLiveScreen}
+          style={({ pressed }) => ({
+            minHeight: 36, justifyContent: "center", paddingHorizontal: 6, opacity: pressed ? 0.6 : 1,
+          })}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+            {t("remoteView")}
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
   if (activeInspection && activeInspection.targetId && isQuickFillAvailable(activeInspection.form)) {
     return (
       <View style={{ marginHorizontal: 8, marginVertical: 6 }}>
@@ -241,7 +366,7 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
           url={activeInspection.url}
           title={activeInspection.title || space.name}
           form={activeInspection.form}
-          disabled={subscription.status !== "live" && !retainedSpace}
+          disabled={subscription.status !== "live" && !activeRetainedSpace}
           initialNotice={updatedNoticeSignature === activeInspection.form.signature ? t("formUpdated") : null}
           onClearNotice={() => setUpdatedNoticeSignature(null)}
           onSubmit={handleInlineSubmit}
@@ -252,7 +377,6 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
     );
   }
 
-  const colors = theme.colors;
   const inspectedUrl = activeInspection?.url ?? "";
   const isHttps = HTTPS_SCHEME_RE.test(inspectedUrl);
   const label = (inspectedUrl ? hostnameFrom(inspectedUrl) : "") || space.name || t("title");

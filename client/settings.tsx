@@ -25,9 +25,11 @@ import {
 } from "../shared/contracts";
 import {
   DEFAULT_SEARCH_ENGINE_URL,
+  egoMobileDeviceSettings,
   egoMobileSettings,
   EgoMobileSettingsSchema,
   isValidSearchEngineUrl,
+  type EgoMobileDeviceSettings,
 } from "../shared/settings";
 import { messages } from "./messages";
 import {
@@ -762,6 +764,12 @@ function Controls({
   const listProfiles = useRpc(egoProfilesListRpc);
   const [summary, setSummary] = useState<EgoSummaryEvent | null>(null);
   useSubscription(egoSummarySubscription, {}, setSummary);
+  const deviceSettings = useSettings(egoMobileDeviceSettings);
+  const deviceReady = deviceSettings.status === "ready";
+  const deviceValues: EgoMobileDeviceSettings = deviceReady
+    ? deviceSettings.values
+    : { displayMode: "auto", autoFocusDesktopApp: true };
+  const deviceDisabled = !deviceReady || deviceSettings.saving;
 
   const [statusState, setStatusState] = useState<HostStatusState>({
     loading: true,
@@ -837,6 +845,13 @@ function Controls({
     { label: t("qualityHigh"), value: "high" },
   ] as const;
 
+  const displayModeOptions = [
+    { label: t("displayModeAuto"), value: "auto" },
+    { label: t("displayModeDesktopApp"), value: "desktop_app" },
+    { label: t("displayModeMobileStream"), value: "mobile_stream" },
+    { label: t("displayModeHidden"), value: "hidden" },
+  ] as const;
+
   const profileOptions = useMemo(() => {
     const base = [
       { label: t("defaultProfileAuto"), value: "" },
@@ -864,6 +879,19 @@ function Controls({
       return ok;
     },
     [loadHostStatus, settings],
+  );
+
+  const changeDevice = useCallback(
+    async (patch: Partial<EgoMobileDeviceSettings>): Promise<void> => {
+      if (deviceSettings.status !== "ready") {
+        return;
+      }
+      await deviceSettings.save(
+        { ...deviceSettings.values, ...patch },
+        deviceSettings.revision,
+      );
+    },
+    [deviceSettings],
   );
 
   const handleRefresh = useCallback(() => {
@@ -904,6 +932,31 @@ function Controls({
           </Text>
         </View>
       )}
+
+      <SettingsSection title={t("sectionThisDevice")}>
+        <SettingsCard>
+          <OptionSegmentedRow
+            colors={colors}
+            compact={layout.compact}
+            label={t("settingsDisplayMode")}
+            aboutLabel={t("aboutOption", { label: t("settingsDisplayMode") })}
+            help={t("settingsDisplayModeHelp")}
+            value={deviceValues.displayMode}
+            options={displayModeOptions}
+            disabled={deviceDisabled}
+            onValueChange={(value) => void changeDevice({ displayMode: value })}
+          />
+          <OptionSwitchRow
+            colors={colors}
+            label={t("settingsAutoFocusDesktopApp")}
+            aboutLabel={t("aboutOption", { label: t("settingsAutoFocusDesktopApp") })}
+            help={t("settingsAutoFocusDesktopAppHelp")}
+            value={deviceValues.autoFocusDesktopApp}
+            disabled={deviceDisabled}
+            onValueChange={(value) => void changeDevice({ autoFocusDesktopApp: value })}
+          />
+        </SettingsCard>
+      </SettingsSection>
 
       <SettingsSection title={t("sectionDisplay")}>
         <SettingsCard>

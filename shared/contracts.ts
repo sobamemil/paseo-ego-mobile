@@ -151,6 +151,12 @@ export const egoSpaceCloseRpc = defineRpc({
   output: z.object({ ok: z.boolean() }),
 });
 
+export const egoWindowOpenRpc = defineRpc({
+  name: "ego.window.open",
+  input: z.object({ spaceId: z.number().int().nonnegative().optional() }),
+  output: z.object({ ok: z.boolean(), reason: z.string().optional() }),
+});
+
 export const egoTabsListRpc = defineRpc({
   name: "ego.tabs.list",
   input: z.object({ spaceId: z.number() }),
@@ -354,6 +360,11 @@ export const egoStreamSubscription = defineSubscription({
   event: EgoStreamEventSchema,
 });
 
+const SpaceOwnerStatusSchema = z.enum(["owned", "unassigned", "archived", "unknown"]);
+const EgoSummarySpaceSchema = EgoTaskSpaceSchema.extend({
+  ownerStatus: SpaceOwnerStatusSchema.default("unassigned"),
+});
+
 export const EgoSummaryEventSchema = z.object({
   type: z.literal("summary"),
   available: z.boolean(),
@@ -364,8 +375,9 @@ export const EgoSummaryEventSchema = z.object({
     name: z.string(),
     recentTabTitles: z.array(z.string()),
     ownerAgentId: z.string().nullable().optional(),
+    ownerStatus: SpaceOwnerStatusSchema.default("unassigned"),
   })),
-  spaces: z.array(EgoTaskSpaceSchema).default([]),
+  spaces: z.array(EgoSummarySpaceSchema).default([]),
 });
 export type EgoSummaryEvent = z.infer<typeof EgoSummaryEventSchema>;
 

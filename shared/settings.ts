@@ -33,7 +33,7 @@ export const EgoMobileSettingsSchema = z.object({
   idleReleaseSeconds: z.number().int().min(30).max(900).default(120),
   enableAgentBindingHook: z.boolean().default(true),
   autoResumeAgent: z.boolean().default(true),
-  showUnassignedBanner: z.boolean().default(true),
+  showUnassignedBanner: z.boolean().default(false),
   searchEngineUrl: z
     .string()
     .default(DEFAULT_SEARCH_ENGINE_URL)
@@ -48,6 +48,22 @@ export const egoMobileSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: EgoMobileSettingsSchema,
+});
+
+export const DeviceDisplayModeSchema = z.enum(["auto", "desktop_app", "mobile_stream", "hidden"]);
+export type DeviceDisplayMode = z.infer<typeof DeviceDisplayModeSchema>;
+
+export const EgoMobileDeviceSettingsSchema = z.object({
+  displayMode: DeviceDisplayModeSchema.default("auto"),
+  autoFocusDesktopApp: z.boolean().default(true),
+});
+export type EgoMobileDeviceSettings = z.infer<typeof EgoMobileDeviceSettingsSchema>;
+
+export const egoMobileDeviceSettings = defineSettings({
+  id: "ego-mobile-device",
+  scope: "device",
+  version: 1,
+  schema: EgoMobileDeviceSettingsSchema,
 });
 
 /** Crisp low-latency JPEG encoding quality and settle timings per preset. */
