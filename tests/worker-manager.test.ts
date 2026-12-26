@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -11,6 +11,10 @@ import {
   buildWorkerEnv,
   createWorkerBridge,
   resolveEgoBrowserPath,
+  WORKER_REQUEST_TIMEOUTS,
+  workerRequestTimeoutMs,
+  type SpawnedProcess,
+  type WorkerBridgeOptions,
 } from "../server/worker-manager";
 
 test("resolvePluginDataDir honors PASEO_PLUGIN_DATA_DIR, PASEO_HOME, PASEO_PLUGIN_ID, and Windows homedir", () => {
@@ -507,4 +511,268 @@ test("stale worker error/exit never overwrites a replacement worker and dispose 
   await pendingBridge.dispose();
   await pendingStart;
   assert.equal(terminated.includes(999), true, "dispose() must terminate pre-ready child");
+});
+
+test("worker request timeout tiers keep control and default budgets above inner CDP caps", () => {
+  assert.equal(WORKER_REQUEST_TIMEOUTS.controlMs, 12_000);
+  assert.equal(WORKER_REQUEST_TIMEOUTS.defaultMs, 15_000);
+  assert.equal(WORKER_REQUEST_TIMEOUTS.healthProbeMs, 1_500);
+  assert.ok(WORKER_REQUEST_TIMEOUTS.controlMs > 8_000, "control outer exceeds general inner CDP");
+  assert.ok(WORKER_REQUEST_TIMEOUTS.defaultMs > 8_000, "default outer exceeds general inner CDP");
+  assert.ok(WORKER_REQUEST_TIMEOUTS.controlMs < 30_000, "control outer stays below Paseo RPC cap");
+  assert.ok(WORKER_REQUEST_TIMEOUTS.defaultMs < 30_000, "default outer stays below Paseo RPC cap");
+  for (const path of ["/space/control", "/space/close", "/spaces?passive=1", "/tabs?spaceId=1", "/tab/action", "/emulation?spaceId=1"]) {
+    assert.equal(workerRequestTimeoutMs(path), 12_000, path);
+  }
+  assert.equal(workerRequestTimeoutMs("/heartbeat"), 1_500);
+  for (const path of ["/cdp", "/input/tap", "/input/text-delta", "/form/submit"]) {
+    assert.equal(workerRequestTimeoutMs(path), 15_000, path);
+  }
+});
+
+interface FakeProc extends EventEmitter {
+  stdin: PassThrough;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+  pid: number;
+  kill: () => boolean;
+}
+
+function makeFakeProc(pid: number): FakeProc {
+  return Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    pid,
+    kill: () => true,
+  });
+}
+
+function hangUntilAbort(_input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  return new Promise<Response>((_resolve, reject) => {
+    const abort = () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+    if (init?.signal?.aborted) {
+      abort();
+      return;
+    }
+    init?.signal?.addEventListener("abort", abort);
+  });
+}
+
+function startFakeBridge(
+  runtimeDir: string,
+  basePort: number,
+  fetchImpl: NonNullable<WorkerBridgeOptions["fetchImpl"]>,
+  timeouts: Pick<
+    WorkerBridgeOptions,
+    "requestTimeoutMs" | "controlRequestTimeoutMs" | "healthProbeTimeoutMs" | "terminationGraceMs"
+  > = {},
+  terminateImpl?: (child: SpawnedProcess, signal?: NodeJS.Signals) => Promise<void>,
+) {
+  const procs: FakeProc[] = [];
+  const signals: Array<{ pid: number | undefined; signal: NodeJS.Signals | undefined }> = [];
+  const bridge = createWorkerBridge({
+    egoBrowserPath: "/fake/ego-browser",
+    runtimeDir,
+    readyTimeoutMs: 2_000,
+    readyPollMs: 5,
+    ...timeouts,
+    spawnImpl(_command, _args, spawnOpts) {
+      const idx = procs.length + 1;
+      const proc = makeFakeProc(300 + idx);
+      procs.push(proc);
+      const cfg = JSON.parse(readFileSync(spawnOpts.env!.EGO_MOBILE_CONFIG!, "utf8")) as { readyPath: string };
+      setTimeout(() => {
+        writeFileSync(cfg.readyPath, JSON.stringify({
+          port: basePort + idx,
+          pid: proc.pid,
+          nodeVersion: "v26.0.0",
+          version: "0.6.5",
+        }));
+      }, 5);
+      return proc;
+    },
+    async terminateImpl(proc, signal) {
+      signals.push({ pid: proc.pid, signal });
+      if (terminateImpl) {
+        await terminateImpl(proc, signal);
+      }
+    },
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/shutdown")) {
+        const proc = procs[procs.length - 1];
+        if (proc) {
+          proc.exitCode = 0;
+          proc.emit("exit", 0, null);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return await fetchImpl(input, init);
+    },
+  });
+  return { bridge, procs, signals };
+}
+
+function okResponse(value: unknown = { ok: true }): Response {
+  return new Response(JSON.stringify(value), { status: 200 });
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2000, label = "condition"): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("timed out waiting for " + label);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+test("control timeout uses WORKER_REQUEST_TIMEOUT and ping gate keeps a healthy worker", async (t) => {
+  const runtimeDir = mkdtempSync(join(tmpdir(), "ego-wm-ping-healthy-"));
+  t.after(() => rmSync(runtimeDir, { recursive: true, force: true }));
+  let pingCalls = 0;
+  const harness = startFakeBridge(runtimeDir, 42000, async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/ping")) {
+      pingCalls += 1;
+      return okResponse();
+    }
+    if (url.endsWith("/space/control")) {
+      return await hangUntilAbort(input, init);
+    }
+    return okResponse();
+  }, {
+    controlRequestTimeoutMs: 25,
+    requestTimeoutMs: 80,
+    healthProbeTimeoutMs: 20,
+    terminationGraceMs: 15,
+  });
+  t.after(() => harness.bridge.dispose());
+  const info = await harness.bridge.ensure();
+  await assert.rejects(
+    harness.bridge.request("POST", "/space/control", { spaceId: 1, action: "take" }),
+    (error: Error & { code?: string }) => (
+      error.message === "worker_request_timeout" && error.code === "WORKER_REQUEST_TIMEOUT"
+    ),
+  );
+  await waitForCondition(() => pingCalls === 1, 1000, "ping health probe");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(harness.signals.length, 0, "healthy responsive worker must not be recycled");
+  assert.equal((await harness.bridge.ensure()).pid, info.pid);
+});
+
+test("unresponsive ping probe recycles the worker and escalates SIGTERM to SIGKILL", async (t) => {
+  const runtimeDir = mkdtempSync(join(tmpdir(), "ego-wm-ping-dead-"));
+  t.after(() => rmSync(runtimeDir, { recursive: true, force: true }));
+  let pingCalls = 0;
+  const harness = startFakeBridge(runtimeDir, 42100, async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/space/control")) {
+      return await hangUntilAbort(input, init);
+    }
+    if (url.endsWith("/ping")) {
+      pingCalls += 1;
+      return await hangUntilAbort(input, init);
+    }
+    return okResponse();
+  }, {
+    controlRequestTimeoutMs: 25,
+    requestTimeoutMs: 80,
+    healthProbeTimeoutMs: 20,
+    terminationGraceMs: 20,
+  });
+  t.after(() => harness.bridge.dispose());
+  const info = await harness.bridge.ensure();
+  await assert.rejects(
+    harness.bridge.request("POST", "/space/control", { spaceId: 1, action: "take" }),
+    /worker_request_timeout/,
+  );
+  await waitForCondition(() => pingCalls === 1, 1000, "ping probe");
+  await waitForCondition(
+    () => harness.signals.filter((entry) => entry.pid === info.pid).length >= 2,
+    1000,
+    "SIGTERM and SIGKILL escalation",
+  );
+  const procSignals = harness.signals
+    .filter((entry) => entry.pid === info.pid)
+    .map((entry) => entry.signal);
+  assert.deepEqual(procSignals, ["SIGTERM", "SIGKILL"]);
+  const replacement = await harness.bridge.ensure();
+  assert.notEqual(replacement.pid, info.pid, "next ensure spawns a replacement after termination");
+});
+
+test("heartbeat timeout recycles the worker directly without ping probing", async (t) => {
+  const runtimeDir = mkdtempSync(join(tmpdir(), "ego-wm-heartbeat-"));
+  t.after(() => rmSync(runtimeDir, { recursive: true, force: true }));
+  let pingCalls = 0;
+  const harness = startFakeBridge(runtimeDir, 42200, async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/heartbeat")) {
+      return await hangUntilAbort(input, init);
+    }
+    if (url.endsWith("/ping")) {
+      pingCalls += 1;
+      return okResponse();
+    }
+    return okResponse();
+  }, {
+    requestTimeoutMs: 80,
+    controlRequestTimeoutMs: 80,
+    healthProbeTimeoutMs: 20,
+    terminationGraceMs: 15,
+  });
+  t.after(() => harness.bridge.dispose());
+  const info = await harness.bridge.ensure();
+  await assert.rejects(harness.bridge.heartbeat(), /worker_request_timeout/);
+  await waitForCondition(
+    () => harness.signals.some((entry) => entry.pid === info.pid),
+    1000,
+    "heartbeat termination signal",
+  );
+  assert.equal(pingCalls, 0, "heartbeat timeout must not wait for a ping probe");
+});
+
+test("stale worker timeout never kills a replacement worker", async (t) => {
+  const runtimeDir = mkdtempSync(join(tmpdir(), "ego-wm-identity-"));
+  t.after(() => rmSync(runtimeDir, { recursive: true, force: true }));
+  let staleSpacesFailed = false;
+  let pingCalls = 0;
+  const harness = startFakeBridge(runtimeDir, 42300, async (input, init) => {
+    const parsed = new URL(String(input));
+    const port = Number(parsed.port);
+    if (parsed.pathname === "/spaces") {
+      if (port === 42301 && !staleSpacesFailed) {
+        staleSpacesFailed = true;
+        throw new Error("socket hang up ECONNRESET");
+      }
+      return okResponse({ spaces: [] });
+    }
+    if (parsed.pathname === "/space/control" && port === 42301) {
+      return await hangUntilAbort(input, init);
+    }
+    if (parsed.pathname === "/ping") {
+      pingCalls += 1;
+      return okResponse();
+    }
+    return okResponse();
+  }, {
+    controlRequestTimeoutMs: 80,
+    requestTimeoutMs: 120,
+    healthProbeTimeoutMs: 30,
+    terminationGraceMs: 20,
+  });
+  t.after(() => harness.bridge.dispose());
+  const info1 = await harness.bridge.ensure();
+  const control = harness.bridge.request("POST", "/space/control", { spaceId: 1, action: "take" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const spaces = await harness.bridge.request("GET", "/spaces");
+  assert.deepEqual(spaces, { spaces: [] });
+  const info2 = await harness.bridge.ensure();
+  assert.notEqual(info2.pid, info1.pid, "retry spawned a replacement worker");
+  await assert.rejects(control, /worker_request_timeout/);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(pingCalls, 0, "stale timeout must not probe or touch replacement worker");
+  assert.equal(harness.signals.some((entry) => entry.pid === info2.pid), false);
+  assert.equal((await harness.bridge.ensure()).pid, info2.pid);
 });

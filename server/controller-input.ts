@@ -13,6 +13,49 @@ export interface DispatchInputOptions {
   readonly viewportCenter?: { readonly x: number; readonly y: number };
 }
 
+/** Merge continuous wheel moves into one latest-wins dispatch. */
+export function mergeWheelInput(previous: InputRequest, next: InputRequest): InputRequest | null {
+  if (previous.event.kind !== "wheel" || next.event.kind !== "wheel") {
+    return null;
+  }
+  if (previous.spaceId !== next.spaceId || previous.targetId !== next.targetId) {
+    return null;
+  }
+  const merged: Extract<InputRequest["event"], { kind: "wheel" }> = {
+    kind: "wheel",
+    deltaX: previous.event.deltaX + next.event.deltaX,
+    deltaY: previous.event.deltaY + next.event.deltaY,
+  };
+  if (typeof next.event.x === "number" && typeof next.event.y === "number") {
+    merged.x = next.event.x;
+    merged.y = next.event.y;
+  } else if (typeof previous.event.x === "number" && typeof previous.event.y === "number") {
+    merged.x = previous.event.x;
+    merged.y = previous.event.y;
+  }
+  return { ...next, event: merged };
+}
+
+function isInputTimeoutError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /input_timeout|CDP timeout|aborted|timed out|timeout|worker_request_timeout/i.test(message);
+}
+
+/** Normalize known transient transport/overload failures; unknown errors still propagate. */
+export function normalizeInputDispatchError(error: unknown): InputResult | null {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message === "input_timeout") {
+    return { ok: false, reason: "input_timeout" };
+  }
+  if (message === "input_overloaded" || message === "space_control_changed" || message === "target_not_in_space") {
+    return { ok: false, reason: message };
+  }
+  if (isInputTimeoutError(error)) {
+    return { ok: false, reason: "input_timeout" };
+  }
+  return null;
+}
+
 /** Called after the controller checks the space lease and the tab. */
 export async function dispatchInput(
   bridge: WorkerBridge,
@@ -20,16 +63,32 @@ export async function dispatchInput(
   options: DispatchInputOptions = {},
 ): Promise<InputResult> {
   const target = { spaceId, targetId };
-  const cdp = (method: string, params: Record<string, unknown>) =>
-    bridge.request("POST", "/cdp", { ...target, method, params });
+  const cdp = async (method: string, params: Record<string, unknown>) => {
+    try {
+      return await bridge.request("POST", "/cdp", { ...target, method, params });
+    } catch (error) {
+      if (isInputTimeoutError(error)) {
+        throw new Error("input_timeout");
+      }
+      throw error;
+    }
+  };
 
   switch (event.kind) {
     case "tap":
     case "doubleTap": {
       const clickCount = event.kind === "doubleTap" ? 2 : event.clickCount ?? 1;
-      const response = await bridge.request("POST", "/input/tap", {
-        ...target, x: event.x, y: event.y, clickCount,
-      });
+      let response: unknown;
+      try {
+        response = await bridge.request("POST", "/input/tap", {
+          ...target, x: event.x, y: event.y, clickCount,
+        });
+      } catch (error) {
+        if (isInputTimeoutError(error)) {
+          return { ok: false, reason: "input_timeout" };
+        }
+        throw error;
+      }
       // Never replay a potentially successful click after an ambiguous response.
       const { focusedInput } = TapResponse.parse(response);
       return { ok: true, reason: null, focusedInput };
@@ -60,7 +119,10 @@ export async function dispatchInput(
     case "insertText":
       try {
         await cdp("Input.insertText", { text: event.text });
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === "input_timeout") {
+          throw error;
+        }
         throw new Error("insert_text_failed");
       }
       break;
@@ -71,7 +133,10 @@ export async function dispatchInput(
           deleteCount: event.deleteCount,
           insertText: event.insertText,
         });
-      } catch {
+      } catch (error) {
+        if (isInputTimeoutError(error)) {
+          return { ok: false, reason: "input_timeout" };
+        }
         // Never surface bridge error details that might contain typed text.
         return { ok: false, reason: "text_delta_failed" };
       }
@@ -99,7 +164,10 @@ export async function dispatchInput(
           accept: event.action === "accept",
           promptText: event.promptText,
         });
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === "input_timeout") {
+          throw error;
+        }
         throw new Error("dialog_failed");
       }
       break;

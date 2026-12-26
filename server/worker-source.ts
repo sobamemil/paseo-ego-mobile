@@ -10,7 +10,7 @@ import { streamSource } from "./worker-stream";
  * server. It never logs typed text, URLs, cookies, or page DOM.
  */
 
-export const WORKER_SCRIPT_VERSION = 9;
+export const WORKER_SCRIPT_VERSION = 11;
 
 const inputTypes = ["password", "email", "url", "number", "search", "tel"];
 
@@ -52,11 +52,16 @@ export function buildWorkerScript(): string {
 /* Ego Mobile worker v${WORKER_SCRIPT_VERSION}. Runs inside "ego-browser nodejs". */
 
 const IDLE_CHECK_MS = 5000;
-const CDP_TIMEOUT_MS = 15000;
+const CDP_TIMEOUT_MS = 8000;
+const CONTROL_CDP_TIMEOUT_MS = 2000;
+const CLEANUP_CDP_TIMEOUT_MS = 1500;
+const NAVIGATION_CDP_TIMEOUT_MS = 3500;
+const INPUT_CDP_TIMEOUT_MS = 4000;
+const MAX_PENDING_INPUTS = 8;
 const DIALOG_PROBE_TIMEOUT_MS = 2500;
 const DIALOG_LIVENESS_TIMEOUT_MS = 400;
 const PAGE_ENABLE_TIMEOUT_MS = 2000;
-const EMULATION_TIMEOUT_MS = 3000;
+const EMULATION_TIMEOUT_MS = 2500;
 const SETTLE_FIRST_MS = 180;
 const SETTLE_AFTER_FRAME_MS = 240;
 const NUDGE_CAPTURE_MS = 80;
@@ -116,13 +121,125 @@ async function main() {
   const parentPid = Number(config.parentPid || 0);
   const idleTimeoutMs = Number(config.idleTimeoutMs || 90000);
 
-${cdpSource}
-  // --- Serialized space mutex (G4/G5/G10) ----------------------------------
-  let spaceMutex = Promise.resolve();
-  function withSpace(spaceId, fn) {
-    const run = spaceMutex.then(fn, fn);
-    spaceMutex = run.catch(() => {});
+  // --- Process-wide ego cursor mutex ---------------------------------------
+  // ego.useTaskSpace selects a process-global cursor used by listTabs/createTab/
+  // setAgentTaskState and 1-arg sendCDPMessage. Only those fast cursor-dependent
+  // calls hold this lock; CDP work stays per-space.
+  let egoCursorTail = Promise.resolve();
+  function withEgoCursor(spaceId, fn) {
+    void spaceId;
+    const run = egoCursorTail.then(fn, fn);
+    egoCursorTail = run.then(() => {}, () => {});
     return run;
+  }
+${cdpSource}
+  // --- Per-space control mutex (G4/G5/G10) ---------------------------------
+  const spaceLanes = new Map();
+  function withSpace(spaceId, fn) {
+    const key = String(spaceId);
+    const previous = spaceLanes.get(key) || Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(() => {}, () => {});
+    spaceLanes.set(key, tail);
+    tail.then(() => {
+      if (spaceLanes.get(key) === tail) spaceLanes.delete(key);
+    });
+    return run;
+  }
+
+  // --- Bounded input lanes isolated from control mutex ---------------------
+  // Inputs never acquire withSpace. A stalled CDP input can only delay later
+  // inputs for the same space, never space control, tab actions, or other spaces.
+  // Clearing bumps the lane epoch so multi-step input loops abort promptly while
+  // the lane stays in the map until the in-flight CDP call settles (no overlap).
+  const inputLanes = new Map();
+  function clearInputLane(spaceId) {
+    const key = String(spaceId);
+    const lane = inputLanes.get(key);
+    if (!lane) return;
+    lane.epoch += 1;
+    const dropped = [];
+    if (lane.current) dropped.push(lane.current);
+    dropped.push(...lane.queue.splice(0));
+    for (const task of dropped) {
+      for (const waiter of task.waiters) {
+        waiter.resolve({ status: 409, body: { error: "space_control_changed" } });
+      }
+      task.waiters.length = 0;
+    }
+    if (!lane.running && inputLanes.get(key) === lane) inputLanes.delete(key);
+  }
+  function enqueueInput(spaceId, task) {
+    const key = String(spaceId);
+    let lane = inputLanes.get(key);
+    if (!lane) {
+      lane = { running: false, current: null, epoch: 0, queue: [] };
+      inputLanes.set(key, lane);
+    }
+    return new Promise((resolve, reject) => {
+      const tail = lane.queue[lane.queue.length - 1];
+      if (task.continuous && tail && tail.continuous
+          && tail.mergeKey === task.mergeKey && task.merge && tail.merge) {
+        tail.payload = task.merge(tail.payload, task.payload);
+        tail.waiters.push({ resolve, reject });
+        return;
+      }
+      if (lane.queue.length >= MAX_PENDING_INPUTS) {
+        resolve({ status: 429, body: { error: "input_overloaded" } });
+        return;
+      }
+      lane.queue.push({
+        continuous: Boolean(task.continuous),
+        mergeKey: task.mergeKey || "",
+        merge: task.merge || null,
+        payload: task.payload,
+        run: task.run,
+        waiters: [{ resolve, reject }],
+      });
+      pumpInputLane(key, lane);
+    });
+  }
+  function pumpInputLane(key, lane) {
+    if (lane.running) return;
+    const next = lane.queue.shift();
+    if (!next) {
+      if (inputLanes.get(key) === lane) inputLanes.delete(key);
+      return;
+    }
+    lane.running = true;
+    lane.current = next;
+    const taskEpoch = lane.epoch;
+    const context = { isAborted: () => lane.epoch !== taskEpoch };
+    Promise.resolve()
+      .then(() => next.run(next.payload, context))
+      .then(
+        (outcome) => {
+          lane.running = false;
+          lane.current = null;
+          const resolved = outcome || { status: 200, body: { ok: true } };
+          for (const waiter of next.waiters) waiter.resolve(resolved);
+          next.waiters.length = 0;
+          pumpInputLane(key, lane);
+        },
+        (error) => {
+          lane.running = false;
+          lane.current = null;
+          for (const waiter of next.waiters) waiter.reject(error);
+          next.waiters.length = 0;
+          pumpInputLane(key, lane);
+        },
+      );
+  }
+  async function bestEffortCdp(promise) {
+    try {
+      return await promise;
+    } catch {
+      // Cleanup CDP failures must never wedge or reject the caller.
+      return null;
+    }
+  }
+  function isCdpTimeoutError(err) {
+    return /CDP timeout/i.test(String((err && err.message) || err || ""));
   }
 
   function ownershipCode(result) {
@@ -184,35 +301,40 @@ ${cdpSource}
     return Boolean(evaluation && !evaluation.exceptionDetails && evaluation.result?.value === 1);
   }
 
-  async function resolveTargetSessionInfoUnlocked(spaceId, targetId, timeoutMs) {
+  async function resolveTargetSessionInfoUnlocked(spaceId, targetId) {
     const stream = streams.get(spaceId + ":" + targetId);
     if (stream && stream.sessionId) {
       return { sessionId: stream.sessionId, ephemeral: false };
     }
-    await ego.useTaskSpace(spaceId);
-    const tabs = normalizeTabs(await ego.listTabs());
+    const tabs = await withEgoCursor(spaceId, async () => {
+      await ego.useTaskSpace(spaceId);
+      return normalizeTabs(await ego.listTabs());
+    });
     if (!tabs.some((tab) => tab.targetId === targetId)) {
       return null;
     }
     const attached = await sendCDP(spaceId, "Target.attachToTarget", {
       targetId,
       flatten: true,
-    }, undefined, timeoutMs);
+    }, undefined, CONTROL_CDP_TIMEOUT_MS);
     const sessionId = attached && attached.sessionId ? String(attached.sessionId) : null;
     return sessionId ? { sessionId, ephemeral: true } : null;
   }
 
   async function clearSpaceEmulationsUnlocked(spaceId) {
-    for (const [key, entry] of [...activeEmulations.entries()]) {
-      if (entry.spaceId !== spaceId) continue;
-      await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, entry.sessionId, EMULATION_TIMEOUT_MS)
-        .catch(() => {});
+    const entries = [...activeEmulations.entries()].filter(([, entry]) => entry.spaceId === spaceId);
+    await Promise.all(entries.map(async ([key, entry]) => {
+      await bestEffortCdp(sendCDP(
+        spaceId, "Emulation.clearDeviceMetricsOverride", {}, entry.sessionId, EMULATION_TIMEOUT_MS,
+      ));
       if (entry.ephemeral && entry.sessionId) {
-        await sendCDP(spaceId, "Target.detachFromTarget", { sessionId: entry.sessionId })
-          .catch(() => {});
+        await bestEffortCdp(sendCDP(
+          spaceId, "Target.detachFromTarget", { sessionId: entry.sessionId },
+          undefined, CONTROL_CDP_TIMEOUT_MS,
+        ));
       }
       activeEmulations.delete(key);
-    }
+    }));
   }
 
   async function findSpace(spaceId) {
@@ -347,35 +469,60 @@ ${spaceRoutes}
           sendJson(res, 200, { ok: true, focusedInput: emptyFocus });
           return;
         }
-        const outcome = await withSpace(spaceId, async () => {
-          if (openDialogs.has(key) || streams.get(key)?.dialog) {
-            return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
-          }
-          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
-          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
-          enterVerifiedTarget(key);
-          try {
-            // The first tap of a double tap already dispatched click 1 on its
-            // release, so only this one press/release pair is sent, carrying
-            // clickCount (2 for a double tap's second click).
-            const mouse = { x, y, button: "left", clickCount };
-            await sendCDP(spaceId, "Input.dispatchMouseEvent",
-              { ...mouse, type: "mousePressed", buttons: 1 }, sessionInfo.sessionId);
-            await sendCDP(spaceId, "Input.dispatchMouseEvent",
-              { ...mouse, type: "mouseReleased", buttons: 0 }, sessionInfo.sessionId);
+        const outcome = await enqueueInput(spaceId, {
+          continuous: false,
+          mergeKey: "",
+          merge: null,
+          payload: null,
+          run: async (payload, context) => {
             if (openDialogs.has(key) || streams.get(key)?.dialog) {
               return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
             }
-            const focusedInput = await probeFocusedInput(spaceId, sessionInfo.sessionId);
-            const stream = streams.get(key);
-            if (stream && typeof stream.nudgeCapture === "function") {
-              stream.nudgeCapture();
+            try {
+              const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+              if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+              enterVerifiedTarget(key);
+              try {
+                // The first tap of a double tap already dispatched click 1 on its
+                // release, so only this one press/release pair is sent, carrying
+                // clickCount (2 for a double tap's second click).
+                const mouse = { x, y, button: "left", clickCount };
+                if (context.isAborted()) {
+                  return { status: 409, body: { error: "space_control_changed" } };
+                }
+                await sendCDP(spaceId, "Input.dispatchMouseEvent",
+                  { ...mouse, type: "mousePressed", buttons: 1 }, sessionInfo.sessionId, INPUT_CDP_TIMEOUT_MS);
+                if (context.isAborted()) {
+                  return { status: 409, body: { error: "space_control_changed" } };
+                }
+                await sendCDP(spaceId, "Input.dispatchMouseEvent",
+                  { ...mouse, type: "mouseReleased", buttons: 0 }, sessionInfo.sessionId, INPUT_CDP_TIMEOUT_MS);
+                if (context.isAborted()) {
+                  return { status: 409, body: { error: "space_control_changed" } };
+                }
+                if (openDialogs.has(key) || streams.get(key)?.dialog) {
+                  return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
+                }
+                const focusedInput = await probeFocusedInput(spaceId, sessionInfo.sessionId);
+                const stream = streams.get(key);
+                if (stream && typeof stream.nudgeCapture === "function") {
+                  stream.nudgeCapture();
+                }
+                return { status: 200, body: { ok: true, focusedInput } };
+              } finally {
+                leaveVerifiedTarget(key);
+                await detachEphemeralSession(spaceId, sessionInfo);
+              }
+            } catch (err) {
+              if (context.isAborted()) {
+                return { status: 409, body: { error: "space_control_changed" } };
+              }
+              if (isCdpTimeoutError(err)) {
+                return { status: 504, body: { error: "input_timeout" } };
+              }
+              return { status: 500, body: { error: "tap_failed" } };
             }
-            return { status: 200, body: { ok: true, focusedInput } };
-          } finally {
-            leaveVerifiedTarget(key);
-            await detachEphemeralSession(spaceId, sessionInfo);
-          }
+          },
         });
         sendJson(res, outcome.status, outcome.body);
         return;
@@ -398,17 +545,27 @@ ${spaceRoutes}
           sendJson(res, 200, { ok: true, focusedInput: emptyFocus });
           return;
         }
-        const outcome = await withSpace(spaceId, async () => {
-          if (openDialogs.has(key) || streams.get(key)?.dialog) {
-            return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
-          }
-          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
-          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
-          try {
-            return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, sessionInfo.sessionId) } };
-          } finally {
-            await detachEphemeralSession(spaceId, sessionInfo);
-          }
+        const outcome = await enqueueInput(spaceId, {
+          continuous: false,
+          mergeKey: "",
+          merge: null,
+          payload: null,
+          run: async () => {
+            if (openDialogs.has(key) || streams.get(key)?.dialog) {
+              return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
+            }
+            try {
+              const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+              if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+              try {
+                return { status: 200, body: { ok: true, focusedInput: await probeFocusedInput(spaceId, sessionInfo.sessionId) } };
+              } finally {
+                await detachEphemeralSession(spaceId, sessionInfo);
+              }
+            } catch {
+              return { status: 200, body: { ok: true, focusedInput: emptyFocus } };
+            }
+          },
         });
         sendJson(res, outcome.status, outcome.body);
         return;
@@ -430,38 +587,65 @@ ${spaceRoutes}
           sendJson(res, 400, { error: "invalid text delta" });
           return;
         }
-        const outcome = await withSpace(spaceId, async () => {
-          const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
-          if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
-          try {
-            const backspaceKey = {
-              key: "Backspace",
-              code: "Backspace",
-              windowsVirtualKeyCode: 8,
-              nativeVirtualKeyCode: 8,
-            };
-            for (let i = 0; i < deleteCount; i += 1) {
-              await sendCDP(spaceId, "Input.dispatchKeyEvent",
-                { type: "rawKeyDown", ...backspaceKey }, sessionInfo.sessionId);
-              await sendCDP(spaceId, "Input.dispatchKeyEvent",
-                { type: "keyUp", ...backspaceKey }, sessionInfo.sessionId);
-            }
-            if (insertText.length > 0) {
-              await sendCDP(spaceId, "Input.insertText", { text: insertText }, sessionInfo.sessionId);
-            }
-            if (deleteCount > 0 || insertText.length > 0) {
-              const stream = streams.get(spaceId + ":" + targetId);
-              if (stream && typeof stream.nudgeCapture === "function") {
-                stream.nudgeCapture();
+        const outcome = await enqueueInput(spaceId, {
+          continuous: false,
+          mergeKey: "",
+          merge: null,
+          payload: null,
+          run: async (payload, context) => {
+            try {
+              const sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+              if (!sessionInfo) return { status: 404, body: { error: "target_not_in_space" } };
+              try {
+                const backspaceKey = {
+                  key: "Backspace",
+                  code: "Backspace",
+                  windowsVirtualKeyCode: 8,
+                  nativeVirtualKeyCode: 8,
+                };
+                for (let i = 0; i < deleteCount; i += 1) {
+                  if (context.isAborted()) {
+                    return { status: 409, body: { error: "space_control_changed" } };
+                  }
+                  await sendCDP(spaceId, "Input.dispatchKeyEvent",
+                    { type: "rawKeyDown", ...backspaceKey }, sessionInfo.sessionId, INPUT_CDP_TIMEOUT_MS);
+                  if (context.isAborted()) {
+                    return { status: 409, body: { error: "space_control_changed" } };
+                  }
+                  await sendCDP(spaceId, "Input.dispatchKeyEvent",
+                    { type: "keyUp", ...backspaceKey }, sessionInfo.sessionId, INPUT_CDP_TIMEOUT_MS);
+                }
+                if (insertText.length > 0) {
+                  if (context.isAborted()) {
+                    return { status: 409, body: { error: "space_control_changed" } };
+                  }
+                  await sendCDP(spaceId, "Input.insertText",
+                    { text: insertText }, sessionInfo.sessionId, INPUT_CDP_TIMEOUT_MS);
+                }
+                if (context.isAborted()) {
+                  return { status: 409, body: { error: "space_control_changed" } };
+                }
+                if (deleteCount > 0 || insertText.length > 0) {
+                  const stream = streams.get(spaceId + ":" + targetId);
+                  if (stream && typeof stream.nudgeCapture === "function") {
+                    stream.nudgeCapture();
+                  }
+                }
+                return { status: 200, body: { ok: true } };
+              } finally {
+                await detachEphemeralSession(spaceId, sessionInfo);
               }
+            } catch (err) {
+              if (context.isAborted()) {
+                return { status: 409, body: { error: "space_control_changed" } };
+              }
+              if (isCdpTimeoutError(err)) {
+                return { status: 504, body: { error: "input_timeout" } };
+              }
+              // Never log or echo raw CDP errors that might contain user input.
+              return { status: 500, body: { error: "text_delta_failed" } };
             }
-            return { status: 200, body: { ok: true } };
-          } catch {
-            // Never log or echo raw CDP errors that might contain user input.
-            return { status: 500, body: { error: "text_delta_failed" } };
-          } finally {
-            await detachEphemeralSession(spaceId, sessionInfo);
-          }
+          },
         });
         sendJson(res, outcome.status, outcome.body);
         return;

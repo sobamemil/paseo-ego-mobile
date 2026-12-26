@@ -19,6 +19,71 @@ export const targetRoutes = String.raw`
           return;
         }
         const isNoDialogError = (err) => /no dialog is showing/i.test(String((err && err.message) || err || ""));
+        const isInputMethod = methodName === "Input.dispatchMouseEvent"
+          || methodName === "Input.dispatchKeyEvent"
+          || methodName === "Input.insertText";
+        const executeCdp = async (payload) => {
+          let sessionId = payload.sessionId;
+          let sessionInfo = null;
+          let verifiedKey = null;
+          if (targetId !== null) {
+            sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
+            if (!sessionInfo) {
+              return { status: 404, body: { error: "target_not_in_space" } };
+            }
+            sessionId = sessionInfo.sessionId;
+            verifiedKey = spaceId + ":" + targetId;
+            enterVerifiedTarget(verifiedKey);
+          } else {
+            await withEgoCursor(spaceId, () => ego.useTaskSpace(spaceId));
+          }
+          try {
+            const cdpTimeout = methodName === "Page.handleJavaScriptDialog"
+              ? DIALOG_PROBE_TIMEOUT_MS
+              : isInputMethod
+                ? INPUT_CDP_TIMEOUT_MS
+                : (methodName === "Page.navigate"
+                  || methodName === "Page.reload"
+                  || methodName === "Page.getNavigationHistory"
+                  || methodName === "Page.navigateToHistoryEntry")
+                  ? NAVIGATION_CDP_TIMEOUT_MS
+                  : methodName.startsWith("Emulation.")
+                    ? EMULATION_TIMEOUT_MS
+                    : CONTROL_CDP_TIMEOUT_MS;
+            const result = await sendCDP(spaceId, methodName, payload.params || {}, sessionId, cdpTimeout);
+            const liveStream = targetId !== null ? streams.get(spaceId + ":" + targetId) : null;
+            if (methodName === "Page.handleJavaScriptDialog" && targetId !== null) {
+              openDialogs.delete(spaceId + ":" + targetId);
+              void liveStream?.onDialogDismissed?.();
+            }
+            if (liveStream && typeof liveStream.nudgeCapture === "function") {
+              const shouldNudge = methodName === "Input.insertText"
+                || (methodName === "Input.dispatchKeyEvent" && payload.params && payload.params.type === "keyUp")
+                || (methodName === "Input.dispatchMouseEvent" && payload.params && payload.params.type === "mouseReleased");
+              if (shouldNudge) {
+                liveStream.nudgeCapture();
+              }
+            }
+            return { status: 200, body: { result: result === undefined ? null : result } };
+          } catch (err) {
+            if (methodName === "Page.handleJavaScriptDialog" && targetId !== null && isNoDialogError(err)) {
+              const key = spaceId + ":" + targetId;
+              openDialogs.delete(key);
+              void streams.get(key)?.onDialogDismissed?.({ noDialog: true });
+              return { status: 200, body: { result: null } };
+            }
+            if (isInputMethod) {
+              if (isCdpTimeoutError(err)) {
+                return { status: 504, body: { error: "input_timeout" } };
+              }
+              return { status: 500, body: { error: "input_failed" } };
+            }
+            throw err;
+          } finally {
+            if (verifiedKey) leaveVerifiedTarget(verifiedKey);
+            await detachEphemeralSession(spaceId, sessionInfo);
+          }
+        };
         // A click or emulation blocked by a synchronous dialog may still hold
         // the space mutex. Bypass withSpace only when (spaceId, targetId) ownership is already proven.
         if (methodName === "Page.handleJavaScriptDialog" && targetId !== null) {
@@ -67,51 +132,34 @@ export const targetRoutes = String.raw`
             }
           }
         }
-        const outcome = await withSpace(spaceId, async () => {
-          let sessionId = body.sessionId;
-          let sessionInfo = null;
-          let verifiedKey = null;
-          if (targetId !== null) {
-            sessionInfo = await resolveTargetSessionInfoUnlocked(spaceId, targetId);
-            if (!sessionInfo) {
-              return { status: 404, body: { error: "target_not_in_space" } };
-            }
-            sessionId = sessionInfo.sessionId;
-            verifiedKey = spaceId + ":" + targetId;
-            enterVerifiedTarget(verifiedKey);
-          } else {
-            await ego.useTaskSpace(spaceId);
-          }
-          try {
-            const cdpTimeout = methodName === "Page.handleJavaScriptDialog" ? DIALOG_PROBE_TIMEOUT_MS : undefined;
-            const result = await sendCDP(spaceId, methodName, body.params || {}, sessionId, cdpTimeout);
-            const liveStream = targetId !== null ? streams.get(spaceId + ":" + targetId) : null;
-            if (methodName === "Page.handleJavaScriptDialog" && targetId !== null) {
-              openDialogs.delete(spaceId + ":" + targetId);
-              void liveStream?.onDialogDismissed?.();
-            }
-            if (liveStream && typeof liveStream.nudgeCapture === "function") {
-              const shouldNudge = methodName === "Input.insertText"
-                || (methodName === "Input.dispatchKeyEvent" && body.params && body.params.type === "keyUp")
-                || (methodName === "Input.dispatchMouseEvent" && body.params && body.params.type === "mouseReleased");
-              if (shouldNudge) {
-                liveStream.nudgeCapture();
+        if (isInputMethod) {
+          const isWheel = methodName === "Input.dispatchMouseEvent"
+            && body.params && body.params.type === "mouseWheel";
+          const outcome = await enqueueInput(spaceId, {
+            continuous: Boolean(isWheel),
+            mergeKey: (targetId || "") + ":mouseWheel",
+            payload: body,
+            merge: (previous, next) => {
+              if (!previous || !next) return next;
+              const prevParams = previous.params || {};
+              const nextParams = next.params || {};
+              const mergedParams = { ...nextParams };
+              mergedParams.deltaX = (Number(prevParams.deltaX) || 0) + (Number(nextParams.deltaX) || 0);
+              mergedParams.deltaY = (Number(prevParams.deltaY) || 0) + (Number(nextParams.deltaY) || 0);
+              if (typeof nextParams.x !== "number" || typeof nextParams.y !== "number") {
+                if (typeof prevParams.x === "number" && typeof prevParams.y === "number") {
+                  mergedParams.x = prevParams.x;
+                  mergedParams.y = prevParams.y;
+                }
               }
-            }
-            return { status: 200, body: { result: result === undefined ? null : result } };
-          } catch (err) {
-            if (methodName === "Page.handleJavaScriptDialog" && targetId !== null && isNoDialogError(err)) {
-              const key = spaceId + ":" + targetId;
-              openDialogs.delete(key);
-              void streams.get(key)?.onDialogDismissed?.({ noDialog: true });
-              return { status: 200, body: { result: null } };
-            }
-            throw err;
-          } finally {
-            if (verifiedKey) leaveVerifiedTarget(verifiedKey);
-            await detachEphemeralSession(spaceId, sessionInfo);
-          }
-        });
+              return { ...next, params: mergedParams };
+            },
+            run: (payload) => executeCdp(payload),
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+        const outcome = await withSpace(spaceId, () => executeCdp(body));
         sendJson(res, outcome.status, outcome.body);
         return;
       }
@@ -123,6 +171,7 @@ export const targetRoutes = String.raw`
         // Space-wide desktop clear without targetId mirrors controller clearEmulation.
         if (targetId === null) {
           if (preset !== "desktop") { sendJson(res, 400, { error: "invalid targetId" }); return; }
+          clearInputLane(spaceId);
           await withSpace(spaceId, async () => {
             await clearSpaceEmulationsUnlocked(spaceId);
             return { status: 200, body: { ok: true, preset: "desktop" } };
@@ -164,7 +213,10 @@ export const targetRoutes = String.raw`
             }
             const prevEmu = activeEmulations.get(key);
             if (prevEmu && prevEmu.ephemeral && prevEmu.sessionId && prevEmu.sessionId !== sessionInfo.sessionId) {
-              await sendCDP(spaceId, "Target.detachFromTarget", { sessionId: prevEmu.sessionId }).catch(() => {});
+              await bestEffortCdp(sendCDP(
+                spaceId, "Target.detachFromTarget", { sessionId: prevEmu.sessionId },
+                undefined, CONTROL_CDP_TIMEOUT_MS,
+              ));
             }
             activeEmulations.set(key, {
               spaceId, targetId, sessionId: sessionInfo.sessionId, preset: "mobile", ephemeral: sessionInfo.ephemeral,
@@ -193,9 +245,9 @@ export const targetRoutes = String.raw`
           }
           enterVerifiedTarget(key);
           try {
-            await sendCDP(
+            await bestEffortCdp(sendCDP(
               spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionInfo.sessionId, EMULATION_TIMEOUT_MS,
-            ).catch(() => {});
+            ));
             activeEmulations.delete(key);
             const stream = streams.get(key);
             if (stream) {
@@ -288,13 +340,29 @@ export const cdpSource = String.raw`
       const obj = { id, method, params: params || {} };
       if (sessionId !== undefined && sessionId !== null) obj.sessionId = sessionId;
       const json = JSON.stringify(obj);
-      try {
+      const dispatch = () => {
         if (ego.sendCDPMessage.length === 1) ego.sendCDPMessage(json);
         else ego.sendCDPMessage(spaceId, json);
-      } catch (err) {
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(err);
+      };
+      if (ego.sendCDPMessage.length === 1) {
+        // 1-arg API uses the process-global ego cursor selected by useTaskSpace.
+        withEgoCursor(spaceId, async () => {
+          await ego.useTaskSpace(spaceId);
+          dispatch();
+        }).catch((err) => {
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(err);
+        });
+      } else {
+        try {
+          dispatch();
+        } catch (err) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(err);
+        }
       }
     });
   }

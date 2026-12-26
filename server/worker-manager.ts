@@ -66,6 +66,14 @@ export interface WorkerBridgeOptions {
   ) => SpawnedProcess;
   terminateImpl?: (child: SpawnedProcess, signal?: NodeJS.Signals) => Promise<void>;
   fetchImpl?: typeof fetch;
+  /** Override default request timeout budget, ms. */
+  requestTimeoutMs?: number;
+  /** Override control-path request timeout budget, ms. */
+  controlRequestTimeoutMs?: number;
+  /** Override fast /ping and /heartbeat health probe timeout, ms. */
+  healthProbeTimeoutMs?: number;
+  /** Override SIGTERM -> SIGKILL escalation grace, ms. */
+  terminationGraceMs?: number;
 }
 
 export interface ResolveEgoBrowserPathOptions {
@@ -81,7 +89,12 @@ const READY_TIMEOUT_MILLISECONDS = 20_000;
 const READY_POLL_MILLISECONDS = 100;
 const HEARTBEAT_INTERVAL_MILLISECONDS = 30_000;
 const SHUTDOWN_TIMEOUT_MILLISECONDS = 3_000;
-const REQUEST_TIMEOUT_MILLISECONDS = 15_000;
+export const WORKER_REQUEST_TIMEOUTS = {
+  defaultMs: 15_000,
+  controlMs: 12_000,
+  healthProbeMs: 1_500,
+  terminationGraceMs: 1_500,
+} as const;
 const TOKEN_BYTE_LENGTH = 24;
 const DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
@@ -126,6 +139,37 @@ function timeoutSignal(milliseconds: number): AbortSignal {
     timer.unref();
   }
   return controller.signal;
+}
+
+export function workerRequestTimeoutMs(
+  requestPath: string,
+  controlTimeoutMs: number = WORKER_REQUEST_TIMEOUTS.controlMs,
+  defaultTimeoutMs: number = WORKER_REQUEST_TIMEOUTS.defaultMs,
+  healthProbeTimeoutMs: number = WORKER_REQUEST_TIMEOUTS.healthProbeMs,
+): number {
+  if (requestPath === "/heartbeat" || requestPath === "/ping") {
+    return healthProbeTimeoutMs;
+  }
+  if (
+    requestPath === "/space/control"
+    || requestPath === "/space/close"
+    || requestPath.startsWith("/spaces")
+    || requestPath.startsWith("/tabs")
+    || requestPath.startsWith("/tab/")
+    || requestPath.startsWith("/emulation")
+  ) {
+    return controlTimeoutMs;
+  }
+  return defaultTimeoutMs;
+}
+
+function shouldProbeAfterTimeout(requestPath: string): boolean {
+  return requestPath === "/space/control"
+    || requestPath === "/space/close"
+    || requestPath.startsWith("/spaces")
+    || requestPath.startsWith("/tabs")
+    || requestPath.startsWith("/tab/")
+    || requestPath.startsWith("/emulation");
 }
 
 /** Build a minimal whitelisted environment for the worker launcher process. */
@@ -293,6 +337,10 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
   const terminateImpl: NonNullable<WorkerBridgeOptions["terminateImpl"]> =
     options.terminateImpl ?? ((proc, signal) => terminateProcess(proc as ChildProcess, signal));
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  const defaultRequestTimeoutMs = options.requestTimeoutMs ?? WORKER_REQUEST_TIMEOUTS.defaultMs;
+  const controlRequestTimeoutMs = options.controlRequestTimeoutMs ?? WORKER_REQUEST_TIMEOUTS.controlMs;
+  const healthProbeTimeoutMs = options.healthProbeTimeoutMs ?? WORKER_REQUEST_TIMEOUTS.healthProbeMs;
+  const terminationGraceMs = options.terminationGraceMs ?? WORKER_REQUEST_TIMEOUTS.terminationGraceMs;
 
   const state: {
     token: string;
@@ -312,11 +360,108 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
     heartbeatTimer: null,
   };
   const activeStreams = new Set<AbortController>();
+  let activeTermination: Promise<void> | null = null;
+  let lastTerminationError: unknown = null;
+  let lastProbeError: unknown = null;
+  let lastHeartbeatError: unknown = null;
 
   function stopHeartbeat(): void {
     if (state.heartbeatTimer) {
       clearInterval(state.heartbeatTimer);
       state.heartbeatTimer = null;
+    }
+  }
+
+  async function terminateSafely(child: SpawnedProcess, signal: NodeJS.Signals): Promise<void> {
+    try {
+      await terminateImpl(child, signal);
+    } catch (error) {
+      lastTerminationError = error;
+    }
+  }
+
+  function waitForExit(child: SpawnedProcess, milliseconds: number): Promise<boolean> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (exited: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(exited);
+      };
+      child.once("exit", () => finish(true));
+      timer = setTimeout(() => finish(false), milliseconds);
+      if (typeof timer === "object" && timer && "unref" in timer) {
+        timer.unref();
+      }
+    });
+  }
+
+  async function terminateWithEscalation(child: SpawnedProcess, graceMs: number): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    await terminateSafely(child, "SIGTERM");
+    const exited = await waitForExit(child, graceMs);
+    if (!exited) {
+      await terminateSafely(child, "SIGKILL");
+    }
+  }
+
+  function trackTermination(task: Promise<void>): Promise<void> {
+    let tracked: Promise<void>;
+    tracked = task.finally(() => {
+      if (activeTermination === tracked) {
+        activeTermination = null;
+      }
+    });
+    activeTermination = tracked;
+    return tracked;
+  }
+
+  /** Drop a wedged worker only if it is still the active expected worker. */
+  function recycleStalledWorker(expectedInfo: WorkerInfo): void {
+    if (state.disposed || state.info !== expectedInfo) {
+      return;
+    }
+    const child = state.child;
+    state.info = null;
+    state.child = null;
+    stopHeartbeat();
+    for (const controller of activeStreams) {
+      controller.abort();
+    }
+    activeStreams.clear();
+    if (child) {
+      void trackTermination(terminateWithEscalation(child, terminationGraceMs));
+    }
+  }
+
+  /** Fast /ping gate: only recycle when the worker HTTP loop itself is unresponsive. */
+  async function probeWorkerHealth(expectedInfo: WorkerInfo): Promise<void> {
+    if (state.disposed || state.info !== expectedInfo) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), healthProbeTimeoutMs);
+    if (typeof timer === "object" && timer && "unref" in timer) {
+      timer.unref();
+    }
+    try {
+      await fetchImpl(baseUrl(expectedInfo) + "/ping", {
+        method: "GET",
+        headers: { Authorization: "Bearer " + state.token },
+        signal: controller.signal,
+      });
+    } catch (error) {
+      lastProbeError = error;
+      recycleStalledWorker(expectedInfo);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -399,6 +544,9 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
       return state.starting;
     }
     state.starting = (async () => {
+      if (activeTermination) {
+        await activeTermination;
+      }
       const bin = await resolveLaunchBinary();
       if (state.disposed) {
         throw new Error("ego-mobile worker disposed while starting");
@@ -448,17 +596,21 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
       }
       const readyInfo = await waitForReady(spawned, launchState);
       if (state.disposed) {
-        await terminateImpl(spawned, "SIGKILL").catch(() => {});
+        await terminateSafely(spawned, "SIGKILL");
         if (state.child === spawned) {
           state.child = null;
         }
         throw new Error("ego-mobile worker disposed while starting");
       }
       state.info = readyInfo;
-      await chmod(readyPath, PRIVATE_FILE_MODE).catch(() => {});
+      await chmod(readyPath, PRIVATE_FILE_MODE).catch((error) => {
+        lastTerminationError = error;
+      });
       if (!state.heartbeatTimer) {
         state.heartbeatTimer = setInterval(() => {
-          void request("POST", "/heartbeat").catch(() => {});
+          void request("POST", "/heartbeat").catch((error) => {
+            lastHeartbeatError = error;
+          });
         }, HEARTBEAT_INTERVAL_MILLISECONDS);
         if (typeof state.heartbeatTimer === "object" && state.heartbeatTimer && "unref" in state.heartbeatTimer) {
           state.heartbeatTimer.unref();
@@ -486,25 +638,55 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    const response = await fetchImpl(baseUrl(current) + requestPath, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: timeoutSignal(REQUEST_TIMEOUT_MILLISECONDS),
-    });
-    const text = await response.text();
-    const parsed: unknown = (() => {
-      try {
-        return text ? JSON.parse(text) : null;
-      } catch {
-        return { error: text };
-      }
-    })();
-    if (!response.ok) {
-      const error = z.object({ error: z.string() }).safeParse(parsed);
-      throw new Error(error.success ? error.data.error : "HTTP " + response.status);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, workerRequestTimeoutMs(
+      requestPath,
+      controlRequestTimeoutMs,
+      defaultRequestTimeoutMs,
+      healthProbeTimeoutMs,
+    ));
+    if (typeof timer === "object" && timer && "unref" in timer) {
+      timer.unref();
     }
-    return parsed;
+    try {
+      const response = await fetchImpl(baseUrl(current) + requestPath, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      const parsed: unknown = (() => {
+        try {
+          return text ? JSON.parse(text) : null;
+        } catch {
+          return { error: text };
+        }
+      })();
+      if (!response.ok) {
+        const error = z.object({ error: z.string() }).safeParse(parsed);
+        throw new Error(error.success ? error.data.error : "HTTP " + response.status);
+      }
+      return parsed;
+    } catch (error) {
+      if (timedOut) {
+        if (requestPath === "/heartbeat") {
+          recycleStalledWorker(current);
+        } else if (shouldProbeAfterTimeout(requestPath)) {
+          void probeWorkerHealth(current);
+        }
+        const timeoutError = new Error("worker_request_timeout") as Error & { code?: string };
+        timeoutError.code = "WORKER_REQUEST_TIMEOUT";
+        throw timeoutError;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function request(method: "GET" | "POST", requestPath: string, body?: unknown): Promise<unknown> {
@@ -612,30 +794,32 @@ export function createWorkerBridge(options: WorkerBridgeOptions = {}): WorkerBri
             headers: { Authorization: "Bearer " + state.token },
             signal: timeoutSignal(SHUTDOWN_TIMEOUT_MILLISECONDS),
           });
-        } catch {
-          // Watchdog handles an unresponsive worker.
+        } catch (error) {
+          lastProbeError = error;
         }
-        const exited = await Promise.race([
-          new Promise<boolean>((resolve) => {
-            if (activeChild.exitCode !== null || activeChild.signalCode !== null) {
-              resolve(true);
-              return;
-            }
-            activeChild.once("exit", () => resolve(true));
-          }),
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), SHUTDOWN_TIMEOUT_MILLISECONDS)),
-        ]);
+        const exited = await waitForExit(activeChild, SHUTDOWN_TIMEOUT_MILLISECONDS);
         if (!exited) {
-          await terminateImpl(activeChild, "SIGKILL").catch(() => {});
+          await trackTermination(terminateWithEscalation(activeChild, terminationGraceMs));
         }
       } else {
-        await terminateImpl(activeChild, "SIGKILL").catch(() => {});
+        await trackTermination(terminateWithEscalation(activeChild, terminationGraceMs));
       }
     }
-    await state.starting?.catch(() => {});
-    await rm(configPath, { force: true }).catch(() => {});
-    await rm(readyPath, { force: true }).catch(() => {});
-    await rm(workerPath, { force: true }).catch(() => {});
+    if (activeTermination) {
+      await activeTermination;
+    }
+    await state.starting?.catch((error) => {
+      lastTerminationError = error;
+    });
+    await rm(configPath, { force: true }).catch((error) => {
+      lastTerminationError = error;
+    });
+    await rm(readyPath, { force: true }).catch((error) => {
+      lastTerminationError = error;
+    });
+    await rm(workerPath, { force: true }).catch((error) => {
+      lastTerminationError = error;
+    });
   }
 
   return { ensure: start, request, openStream, heartbeat, dispose };

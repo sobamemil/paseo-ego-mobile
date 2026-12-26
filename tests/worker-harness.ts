@@ -65,6 +65,7 @@ interface FakeWorker {
   readSubmitted(): Promise<unknown>;
   hold(method: string): Promise<void>;
   release(method: string): Promise<void>;
+  setEgoCursorDelay(ms: number): Promise<void>;
   request(method: "GET" | "POST", path: string, data?: unknown): Promise<{ status: number; body: unknown }>;
   openSse(query: string, events: WorkerEvent[]): { close(): void };
   dispose(): void;
@@ -123,6 +124,8 @@ let fakeProfiles = [
 ];
 let nextCreateSpaceId = ${JSON.stringify(createSpaceId)};
 let egoCalls = [];
+let currentTaskSpace = null;
+let egoCursorDelayMs = 0;
 const heldMethods = new Set();
 const heldResponses = new Map();
 let pageState = {
@@ -1603,10 +1606,15 @@ globalThis.ego = {
     if (space && space.ownership !== "agent") {
       throw new Error("EGO_OWNERSHIP_REQUIRED");
     }
+    currentTaskSpace = Number(id);
+    if (egoCursorDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, egoCursorDelayMs));
+    }
   },
   async listTabs() {
     egoCalls.push("listTabs");
-    return { tabs: [{ targetId: "t1", title: "Tab", url: "https://example.test/", active: true }] };
+    const cursor = currentTaskSpace === 2 ? 2 : 1;
+    return { tabs: [{ targetId: "t" + cursor, title: "Tab", url: "https://example.test/", active: true }] };
   },
   async listTaskSpaces() {
     return { taskSpaces: fakeSpaces.map((entry) => ({ ...entry })) };
@@ -1650,7 +1658,9 @@ globalThis.ego = {
   async getBrowserVersion() { return { currentVersion: "0.6.5" }; },
   async createTaskSpace(name) { return { id: nextCreateSpaceId, name: String(name) }; },
   async listProfiles() { return { profiles: fakeProfiles }; },
-  async createTab(url) { return { targetId: "t2", url: url || "" }; },
+  async createTab(url) {
+    return { targetId: "created-" + (currentTaskSpace === 2 ? 2 : 1), url: url || "" };
+  },
   async closeTaskSpace() { return {}; },
   async setAgentTaskState() {},
   sendCDPMessage(spaceId, json) {
@@ -1898,6 +1908,9 @@ process.stdin.on("data", (chunk) => {
       heldResponses.delete(cmd.method);
       for (const deliver of list) deliver();
       process.stdout.write("RELEASE_ACK:" + cmd.method + "\\n");
+    } else if (cmd.cmd === "setEgoCursorDelay") {
+      egoCursorDelayMs = Number(cmd.ms) || 0;
+      process.stdout.write("EGO_CURSOR_DELAY_ACK\\n");
     }
   }
 });
@@ -2056,6 +2069,11 @@ export async function spawnFakeWorker(options: SpawnFakeWorkerOptions = {}): Pro
       const before = stdout.length;
       child.stdin!.write(JSON.stringify({ cmd: "release", method }) + "\n");
       await waitFor(() => stdout.slice(before).includes(marker), 5000, "release ack " + method);
+    },
+    async setEgoCursorDelay(ms: number) {
+      const before = stdout.length;
+      child.stdin!.write(JSON.stringify({ cmd: "setEgoCursorDelay", ms }) + "\n");
+      await waitFor(() => stdout.slice(before).includes("EGO_CURSOR_DELAY_ACK\n"), 5000, "ego cursor delay ack");
     },
     async request(method, path, data) {
       const response = await fetch(base + path, {

@@ -10,7 +10,7 @@ import { buildWorkerScript, WORKER_SCRIPT_VERSION } from "../server/worker-sourc
 const script = buildWorkerScript();
 
 test("worker script is versioned and non-empty", () => {
-  assert.equal(WORKER_SCRIPT_VERSION, 9);
+  assert.equal(WORKER_SCRIPT_VERSION, 11);
   assert.ok(script.length > 1000);
   // Stream settle uses event-driven one-shot setTimeout, never permanent setInterval polling.
   assert.equal(/settleTimer\s*=\s*setInterval/.test(script), false);
@@ -2448,4 +2448,248 @@ test("modal dialog login, login-sidebar, /author/write route, split aside login,
   assert.ok(asideForm);
   assert.equal(asideForm.isAuthForm, true, "<aside> login form must not be suppressed by a search form");
   assert.deepEqual(asideForm.fields.map((f) => f.kind), ["email", "password"]);
+});
+
+async function workerResponseWithin<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([
+    promise.catch(() => null),
+    sleep(ms).then(() => null),
+  ]);
+}
+
+test("worker input lane isolates control from stalled input and drops stale queued inputs on control change", { timeout: 15000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.hold("Input.dispatchMouseEvent");
+  const target = { spaceId: 1, targetId: "t1" };
+  const first = worker.request("POST", "/cdp", {
+    ...target,
+    method: "Input.dispatchMouseEvent",
+    params: { type: "mouseWheel", x: 10, y: 10, deltaX: 0, deltaY: 1 },
+  });
+  await waitFor(
+    () => worker.count("Input.dispatchMouseEvent") === 1,
+    5000,
+    "first stalled wheel dispatch",
+  );
+  const burst = Array.from({ length: 10 }, (_, index) => worker.request("POST", "/cdp", {
+    ...target,
+    method: "Input.dispatchMouseEvent",
+    params: { type: "mouseWheel", x: 20 + index, y: 30, deltaX: 0, deltaY: index + 2 },
+  }));
+  await sleep(50);
+
+  // Control operations on the same space must not wait behind the stalled input lane.
+  const controlStartedAt = Date.now();
+  const control = await workerResponseWithin(
+    worker.request("POST", "/space/control", { spaceId: 1, action: "take" }),
+    1200,
+  );
+  const controlElapsed = Date.now() - controlStartedAt;
+  const tabStartedAt = Date.now();
+  const tabAction = await workerResponseWithin(
+    worker.request("POST", "/tab/action", { spaceId: 1, targetId: "t1", action: "activate" }),
+    1200,
+  );
+  const tabElapsed = Date.now() - tabStartedAt;
+
+  assert.ok(control, `space control must respond while input is stalled (elapsed ${controlElapsed}ms)`);
+  assert.equal(control.status, 200);
+  assert.ok(controlElapsed < 1000, "space control must not wait on stalled input");
+  assert.ok(tabAction, `tab action must respond while input is stalled (elapsed ${tabElapsed}ms)`);
+  assert.equal(tabAction.status, 200);
+  assert.ok(tabElapsed < 1000, "tab action must not wait on stalled input");
+
+  // Stale queued inputs from before the control change are dropped cleanly.
+  const dropped = await Promise.all([first, ...burst]);
+  assert.equal(dropped.every((response) => response.status === 409), true);
+  assert.equal(dropped.every((response) => (
+    response.body as { error?: string }
+  ).error === "space_control_changed"), true);
+  assert.equal(worker.count("Input.dispatchMouseEvent"), 1, "stalled lane never dispatched concurrent calls");
+
+  await worker.release("Input.dispatchMouseEvent");
+  const fresh = await worker.request("POST", "/cdp", {
+    ...target,
+    method: "Input.dispatchMouseEvent",
+    params: { type: "mouseWheel", x: 5, y: 6, deltaX: 0, deltaY: 7 },
+  });
+  assert.equal(fresh.status, 200);
+  const wheels = worker.calls().filter((call) => (
+    call.method === "Input.dispatchMouseEvent" && call.params?.type === "mouseWheel"
+  ));
+  assert.equal(wheels.length, 2, "input lane works immediately after control change");
+});
+
+test("worker input lane coalesces wheel bursts without dispatching them concurrently", { timeout: 15000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.hold("Input.dispatchMouseEvent");
+  const target = { spaceId: 1, targetId: "t1" };
+  const first = worker.request("POST", "/cdp", {
+    ...target,
+    method: "Input.dispatchMouseEvent",
+    params: { type: "mouseWheel", x: 10, y: 10, deltaX: 0, deltaY: 1 },
+  });
+  await waitFor(
+    () => worker.count("Input.dispatchMouseEvent") === 1,
+    5000,
+    "first stalled wheel dispatch",
+  );
+
+  // 30 concurrent wheel RPCs during a stalled dispatch must coalesce in the input lane.
+  const burst = Array.from({ length: 30 }, (_, index) => worker.request("POST", "/cdp", {
+    ...target,
+    method: "Input.dispatchMouseEvent",
+    params: { type: "mouseWheel", x: 20 + index, y: 30, deltaX: 0, deltaY: index + 2 },
+  }));
+  await sleep(50);
+  const wheelCallsWhileStalled = worker.calls().filter((call) => (
+    call.method === "Input.dispatchMouseEvent" && call.params?.type === "mouseWheel"
+  ));
+  assert.equal(wheelCallsWhileStalled.length, 1, "stalled lane never dispatches concurrent wheel calls");
+
+  await worker.release("Input.dispatchMouseEvent");
+  const responses = await Promise.all([first, ...burst]);
+  assert.equal(responses.every((response) => response.status === 200), true);
+
+  const wheels = worker.calls().filter((call) => (
+    call.method === "Input.dispatchMouseEvent" && call.params?.type === "mouseWheel"
+  ));
+  assert.equal(wheels.length, 2, "31 wheel RPCs collapse to the stalled call plus one merged call");
+  assert.equal(wheels[1].params?.deltaY, 495, "merged wheel deltas are summed (2..31)");
+  assert.equal(wheels[1].params?.x, 49, "merged wheel uses latest coordinates");
+  assert.equal(wheels[1].params?.y, 30);
+});
+
+test("worker input lane bounds queued discrete taps and rejects excess with input_overloaded", { timeout: 15000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+
+  await worker.hold("Input.dispatchMouseEvent");
+  const requests = Array.from({ length: 30 }, () => worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 5, y: 6, clickCount: 1,
+  }));
+  const responses: Array<{ status: number; body: unknown } | null> = requests.map(() => null);
+  requests.forEach((request, index) => {
+    void request.then((response) => { responses[index] = response; });
+  });
+
+  // Overflow rejections must arrive immediately while the first tap is still stalled.
+  await waitFor(
+    () => responses.some((response) => response !== null),
+    5000,
+    "input lane overload rejection",
+  );
+  await sleep(100);
+  const overloaded = responses.filter((response) => response?.status === 429);
+  const stalledOrQueued = responses.filter((response) => response === null);
+  assert.ok(overloaded.length >= 10, `expected bounded queue overloads, got ${overloaded.length}`);
+  assert.ok(stalledOrQueued.length <= 9, `pending queue must stay bounded, got ${stalledOrQueued.length}`);
+  for (const response of overloaded) {
+    assert.deepEqual(response?.body, { error: "input_overloaded" });
+  }
+
+  await worker.release("Input.dispatchMouseEvent");
+  const settled = await Promise.all(requests);
+  const okCount = settled.filter((response) => response.status === 200).length;
+  const rejectedCount = settled.filter((response) => response.status === 429).length;
+  assert.equal(okCount, stalledOrQueued.length, "only queued taps eventually execute");
+  assert.equal(okCount + rejectedCount, 30);
+  assert.ok(okCount <= 9, "accepted taps stay bounded");
+  assert.ok(rejectedCount >= 10);
+});
+
+test("multi-space tab and input cursor operations serialize without cross-talk", { timeout: 15000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  await worker.setSpaces([
+    { id: 1, name: "one", ownership: "agent" },
+    { id: 2, name: "two", ownership: "agent" },
+  ]);
+  await worker.setEgoCursorDelay(25);
+
+  const [tabs1, tabs2, create1, create2] = await Promise.all([
+    worker.request("GET", "/tabs?spaceId=1"),
+    worker.request("GET", "/tabs?spaceId=2"),
+    worker.request("POST", "/tab/create", { spaceId: 1, url: "https://one.test/" }),
+    worker.request("POST", "/tab/create", { spaceId: 2, url: "https://two.test/" }),
+  ]);
+  assert.equal(tabs1.status, 200);
+  assert.equal(tabs2.status, 200);
+  assert.equal((tabs1.body as { tabs: Array<{ targetId: string }> }).tabs[0].targetId, "t1");
+  assert.equal((tabs2.body as { tabs: Array<{ targetId: string }> }).tabs[0].targetId, "t2");
+  assert.equal((create1.body as { targetId: string }).targetId, "created-1");
+  assert.equal((create2.body as { targetId: string }).targetId, "created-2");
+
+  // Tab action re-acquires the cursor around listTabs even after awaiting CDP.
+  await worker.setEgoCursorDelay(0);
+  await worker.hold("Target.activateTarget");
+  const activated = worker.request("POST", "/tab/action", {
+    spaceId: 1, targetId: "t1", action: "activate",
+  });
+  await waitFor(() => worker.count("Target.activateTarget") === 1, 5000, "activateTarget stalled");
+  const otherTabs = await worker.request("GET", "/tabs?spaceId=2");
+  assert.equal((otherTabs.body as { tabs: Array<{ targetId: string }> }).tabs[0].targetId, "t2");
+  await worker.release("Target.activateTarget");
+  const activation = await activated;
+  assert.equal(activation.status, 200);
+  assert.equal((activation.body as { tabs: Array<{ targetId: string }> }).tabs[0].targetId, "t1");
+});
+
+test("per-target emulation does not abort in-flight input lane", { timeout: 15000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  await worker.hold("Input.dispatchMouseEvent");
+  const tap = worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 5, y: 6, clickCount: 1,
+  });
+  await waitFor(() => worker.count("Input.dispatchMouseEvent") === 1, 5000, "tap stalled");
+  const emulation = await worker.request(
+    "GET", "/emulation?spaceId=1&targetId=t1&preset=mobile&width=390&height=660",
+  );
+  assert.equal(emulation.status, 200);
+  await worker.release("Input.dispatchMouseEvent");
+  const tapResponse = await tap;
+  assert.equal(tapResponse.status, 200, "per-target emulation must not abort taps");
+});
+
+test("new input waits for a cleared in-flight input CDP call before dispatching", { timeout: 15000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  await worker.hold("Input.dispatchMouseEvent");
+  const first = worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 5, y: 6, clickCount: 1,
+  });
+  await waitFor(() => worker.count("Input.dispatchMouseEvent") === 1, 5000, "first tap stalled");
+  const control = await worker.request("POST", "/space/control", { spaceId: 1, action: "take" });
+  assert.equal(control.status, 200);
+
+  const firstSettled = await workerResponseWithin(first, 500);
+  assert.equal(firstSettled?.status, 409, "cleared tap waiter settles immediately");
+  const second = worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 7, y: 8, clickCount: 1,
+  });
+  await sleep(80);
+  assert.equal(worker.count("Input.dispatchMouseEvent"), 1, "no concurrent CDP on cleared lane");
+
+  await worker.release("Input.dispatchMouseEvent");
+  const secondResponse = await second;
+  assert.equal(secondResponse.status, 200);
+  assert.equal(worker.count("Input.dispatchMouseEvent"), 3, "only the new tap dispatches press and release");
+});
+
+test("input CDP timeout returns 504 input_timeout", { timeout: 10000 }, async (t) => {
+  const worker = await spawnFakeWorker();
+  t.after(() => worker.dispose());
+  await worker.hold("Input.dispatchMouseEvent");
+  const startedAt = Date.now();
+  const response = await worker.request("POST", "/input/tap", {
+    spaceId: 1, targetId: "t1", x: 5, y: 6, clickCount: 1,
+  });
+  assert.equal(response.status, 504);
+  assert.deepEqual(response.body, { error: "input_timeout" });
+  assert.ok(Date.now() - startedAt >= 3500, "waited for the 4s input CDP timeout");
 });
