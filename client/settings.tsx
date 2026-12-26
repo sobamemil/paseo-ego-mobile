@@ -31,7 +31,7 @@ import {
   isValidSearchEngineUrl,
   type EgoMobileDeviceSettings,
 } from "../shared/settings";
-import { messages } from "./messages";
+import { messages, translateError } from "./messages";
 import {
   detectSearchEnginePreset,
   type IntervalField,
@@ -928,7 +928,7 @@ function Controls({
         >
           <Icon name="AlertCircle" size={16} color={colors.statusDanger} />
           <Text style={{ flex: 1, fontSize: 13, color: colors.statusDanger }}>
-            {settings.saveError}
+            {translateError(t, settings.saveError, "requestFailed")}
           </Text>
         </View>
       )}
@@ -1088,7 +1088,7 @@ export function EgoSettings({ theme, layout }: PluginSurfaceProps) {
   if (settings.status !== "ready") {
     return (
       <SettingsSection title={t("settings")}>
-        <Text style={style}>{settings.error}</Text>
+        <Text style={style}>{translateError(t, settings.error, "requestFailed")}</Text>
         <SettingsAction
           label={t("tryAgain")}
           actionLabel={t("reload")}

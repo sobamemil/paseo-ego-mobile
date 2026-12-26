@@ -40,13 +40,19 @@ export const streamSource = String.raw`
     if (sessionId) {
       const spaceId = stream.spaceId;
       return (async () => {
-        await sendCDP(spaceId, "Page.stopScreencast", {}, sessionId).catch(() => {});
+        await bestEffortCdp(sendCDP(
+          spaceId, "Page.stopScreencast", {}, sessionId, CLEANUP_CDP_TIMEOUT_MS,
+        ));
         const emu = activeEmulations.get(key);
         if (emu && emu.sessionId === sessionId) {
-          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId, EMULATION_TIMEOUT_MS).catch(() => {});
+          await bestEffortCdp(sendCDP(
+            spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId, EMULATION_TIMEOUT_MS,
+          ));
           activeEmulations.delete(key);
         }
-        await sendCDP(spaceId, "Target.detachFromTarget", { sessionId }).catch(() => {});
+        await bestEffortCdp(sendCDP(
+          spaceId, "Target.detachFromTarget", { sessionId }, undefined, CLEANUP_CDP_TIMEOUT_MS,
+        ));
       })().then(() => {
         lastActivity = Date.now();
         finish();
@@ -286,7 +292,8 @@ export const streamSource = String.raw`
             expression: "JSON.stringify({ href: location.href, title: document.title })",
             returnByValue: true,
           }, stream.sessionId),
-          sendCDP(spaceId, "Page.getNavigationHistory", {}, stream.sessionId).catch(() => null),
+          sendCDP(spaceId, "Page.getNavigationHistory", {}, stream.sessionId, NAVIGATION_CDP_TIMEOUT_MS)
+            .catch(() => null),
           inspectForm(spaceId, stream.sessionId).catch(() => null),
         ]);
         if (stream.stopping || seq !== stateSeq || stream.dialog) return;
@@ -422,27 +429,33 @@ export const streamSource = String.raw`
       const sessionId = stream.sessionId;
       stream.sessionId = null;
       if (screencast && sessionId) {
-        await sendCDP(spaceId, "Page.stopScreencast", {}, sessionId).catch(() => {});
+        await bestEffortCdp(sendCDP(
+          spaceId, "Page.stopScreencast", {}, sessionId, CLEANUP_CDP_TIMEOUT_MS,
+        ));
       }
       if (sessionId) {
         const emu = activeEmulations.get(key);
         if (emu && emu.sessionId === sessionId) {
-          await sendCDP(spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId, EMULATION_TIMEOUT_MS).catch(() => {});
+          await bestEffortCdp(sendCDP(
+            spaceId, "Emulation.clearDeviceMetricsOverride", {}, sessionId, EMULATION_TIMEOUT_MS,
+          ));
           activeEmulations.delete(key);
         }
-        await sendCDP(spaceId, "Target.detachFromTarget",
-          { sessionId }).catch(() => {});
+        await bestEffortCdp(sendCDP(
+          spaceId, "Target.detachFromTarget", { sessionId },
+          undefined, CLEANUP_CDP_TIMEOUT_MS,
+        ));
       }
       try { stream.res.end(); } catch {}
       return stream;
     };
 
     try {
-      const targetOwned = await withSpace(spaceId, async () => {
+      const targetOwned = await withSpace(spaceId, () => withEgoCursor(spaceId, async () => {
         await ego.useTaskSpace(spaceId);
         const tabs = normalizeTabs(await ego.listTabs());
         return tabs.some((tab) => tab.targetId === targetId);
-      });
+      }));
       if (cancelled()) return await abandon(false);
       if (!targetOwned) {
         stream.attaching = false;
@@ -452,7 +465,7 @@ export const streamSource = String.raw`
       }
       const attached = await sendCDP(spaceId, "Target.attachToTarget", {
         targetId, flatten: true,
-      });
+      }, undefined, CONTROL_CDP_TIMEOUT_MS);
       stream.sessionId = attached && attached.sessionId;
       if (cancelled()) return await abandon(false);
       try {

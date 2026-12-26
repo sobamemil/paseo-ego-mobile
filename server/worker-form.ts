@@ -131,22 +131,24 @@ export const formHelpersSource = String.raw`
   async function restoreWaitingOwnershipUnlocked(spaceId) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const restored = await ego.handOffTaskSpace(spaceId);
+        const restored = await withEgoCursor(spaceId, () => ego.handOffTaskSpace(spaceId));
         if (!ownershipCode(restored)) return true;
-      } catch {}
+      } catch (err) {
+        void err;
+      }
     }
     return false;
   }
 
   async function detachEphemeralSession(spaceId, sessionInfo) {
     if (!sessionInfo || !sessionInfo.ephemeral || !sessionInfo.sessionId) return;
-    await sendCDP(
+    await bestEffortCdp(sendCDP(
       spaceId,
       "Target.detachFromTarget",
       { sessionId: sessionInfo.sessionId },
       undefined,
-      PEEK_CDP_TIMEOUT_MS,
-    ).catch(() => {});
+      CONTROL_CDP_TIMEOUT_MS,
+    ));
   }
 
   function normalizeCaptchaBox(raw) {
@@ -824,14 +826,16 @@ export const formRoutes = String.raw`
           }
           try {
             if (isWaitingPeek) {
-              const takeResult = await ego.takeOverTaskSpace(spaceId);
+              const takeResult = await withEgoCursor(spaceId, () => ego.takeOverTaskSpace(spaceId));
               if (ownershipCode(takeResult)) {
                 return { status: 200, body: { form: null, targetId: null } };
               }
               tookOver = true;
             }
-            await ego.useTaskSpace(spaceId);
-            const tabs = normalizeTabs(await ego.listTabs());
+            const tabs = await withEgoCursor(spaceId, async () => {
+              await ego.useTaskSpace(spaceId);
+              return normalizeTabs(await ego.listTabs());
+            });
             activeTab = tabs.find((tab) => tab.active) || tabs[0] || null;
             if (!activeTab) {
               return { status: 200, body: { form: null, targetId: null, url: "", title: "" } };
@@ -850,7 +854,7 @@ export const formRoutes = String.raw`
               const attached = await sendCDP(spaceId, "Target.attachToTarget", {
                 targetId: activeTab.targetId,
                 flatten: true,
-              }, undefined, timeoutMs);
+              }, undefined, CONTROL_CDP_TIMEOUT_MS);
               const attachedId = attached && attached.sessionId ? String(attached.sessionId) : null;
               sessionInfo = attachedId ? { sessionId: attachedId, ephemeral: true } : null;
             }
@@ -953,7 +957,7 @@ export const formRoutes = String.raw`
             const targetKey = spaceId + ":" + targetId;
             peekingSpaces.add(spaceId);
             try {
-              const takeResult = await ego.takeOverTaskSpace(spaceId);
+              const takeResult = await withEgoCursor(spaceId, () => ego.takeOverTaskSpace(spaceId));
               if (ownershipCode(takeResult)) {
                 return {
                   status: 200,
@@ -1049,7 +1053,7 @@ export const formRoutes = String.raw`
             let sessionInfo = null;
             peekingSpaces.add(spaceId);
             try {
-              const takeResult = await ego.takeOverTaskSpace(spaceId);
+              const takeResult = await withEgoCursor(spaceId, () => ego.takeOverTaskSpace(spaceId));
               if (ownershipCode(takeResult)) {
                 return { status: 200, body: { ok: false, form: null, reason: "takeover_failed" } };
               }

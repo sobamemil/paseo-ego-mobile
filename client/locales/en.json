@@ -65,7 +65,6 @@
   "openDesktopApp": "Open ego lite",
   "remoteView": "Remote view",
   "desktopOpenFailed": "Could not open ego lite. Opening remote view.",
-  "desktopOpenFailedReason": "Could not open ego lite ({{reason}}). Opening remote view.",
   "settingsFormat": "Frame format",
   "settingsFormatHelp": "JPEG prioritizes fast response across networks. WebP can reduce data size when supported.",
   "settingsQuality": "Quality",
@@ -159,5 +158,11 @@
   "navTargetIdRequired": "Select a browser tab first",
   "navUrlRequired": "Enter a web address or search phrase",
   "navNoHistoryEntry": "No history entry in that direction",
-  "navigationFailed": "Could not open that address"
+  "navigationFailed": "Could not open that address",
+  "requestFailed": "Could not complete the request. Please try again.",
+  "errorTimeout": "The request timed out. Please try again.",
+  "errorAborted": "The request was cancelled. Please try again.",
+  "errorOverloaded": "Too many requests. Please try again in a moment.",
+  "errorDisconnected": "The browser connection was lost. Check that ego lite is running.",
+  "errorControlTimeout": "Screen control timed out. Please try again."
 }

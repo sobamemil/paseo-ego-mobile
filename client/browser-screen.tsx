@@ -13,11 +13,13 @@ import {
   reconcileFormSubmit, reconcileHybridForm, resolveHybridMode, selectHybridMode,
   type HybridModeState, type HybridViewMode,
 } from "../shared/hybrid";
+import { WHEEL_THROTTLE_MS } from "../shared/gestures";
+import { createCoalescingScheduler, type CoalescingScheduler } from "../shared/input-scheduler";
 import { BrowserHeader } from "./browser-header";
 import { DialogOverlay } from "./dialog-overlay";
 import { InputBar } from "./input-bar";
 import type en from "./locales/en.json";
-import { messages } from "./messages";
+import { messages, translateError } from "./messages";
 import { QuickFillCard, type QuickFillRefreshResult, type QuickFillSubmitResult } from "./quick-fill-card";
 import { selectedSpaceTitle } from "./space-labels";
 import { SpacesList } from "./spaces-list";
@@ -58,15 +60,39 @@ const NAVIGATION_ERROR_KEYS: Readonly<Record<string, keyof typeof en>> = {
 function useAction(initialBusy: boolean) {
   const [busy, setBusy] = useState(initialBusy);
   const toast = useToast();
+  const { t } = useTranslation(messages);
   const currentToast = useRef(toast);
   currentToast.current = toast;
+  const currentT = useRef(t);
+  currentT.current = t;
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
     try { await action(); }
-    catch (error) { currentToast.current.error(error instanceof Error ? error.message : String(error)); }
+    catch (error) {
+      currentToast.current.error(translateError(currentT.current, error, "requestFailed"));
+    }
     finally { setBusy(false); }
   }, []);
   return { busy, run };
+}
+
+type InputRpcResult = {
+  readonly ok: boolean;
+  readonly reason: string | null;
+  readonly focusedInput?: EgoFocusedInput | null;
+};
+
+function inputFailureKey(reason: string | null | undefined): "errorOverloaded" | "errorTimeout" | "inputFailed" | null {
+  if (reason === "space_control_changed") {
+    return null;
+  }
+  if (reason === "input_overloaded") {
+    return "errorOverloaded";
+  }
+  if (reason === "input_timeout") {
+    return "errorTimeout";
+  }
+  return "inputFailed";
 }
 
 type BrowserScreenProps = PluginScreenProps & {
@@ -221,6 +247,8 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   const changeTab = useRpc(egoTabActionRpc);
   const navigate = useRpc(egoNavigateRpc);
   const sendInput = useRpc(egoInputRpc);
+  const sendInputRef = useRef(sendInput);
+  sendInputRef.current = sendInput;
   const emulate = useRpc(egoEmulationRpc);
   const inspectForm = useRpc(egoFormInspectRpc);
   const refreshCaptcha = useRpc(egoFormRefreshCaptchaRpc);
@@ -247,6 +275,51 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
   initialModeRef.current = initialMode;
   const activeTargetRef = useRef<string | null>(null);
   activeTargetRef.current = targetId;
+  const mountedRef = useRef(true);
+  const inputSchedulerRef = useRef<CoalescingScheduler<EgoInputEvent, InputRpcResult | null> | null>(null);
+  if (!inputSchedulerRef.current) {
+    inputSchedulerRef.current = createCoalescingScheduler<EgoInputEvent, InputRpcResult | null>({
+      send: async (event) => {
+        const currentTarget = activeTargetRef.current;
+        if (!controlledRef.current || !currentTarget) {
+          return null;
+        }
+        return await sendInputRef.current({ spaceId, targetId: currentTarget, event });
+      },
+      isContinuous: (event) => event.kind === "wheel",
+      mergeContinuous: (previous, next) => {
+        if (previous.kind !== "wheel" || next.kind !== "wheel") {
+          return null;
+        }
+        const merged: Extract<EgoInputEvent, { kind: "wheel" }> = {
+          kind: "wheel",
+          deltaX: previous.deltaX + next.deltaX,
+          deltaY: previous.deltaY + next.deltaY,
+        };
+        if (typeof next.x === "number" && typeof next.y === "number") {
+          merged.x = next.x;
+          merged.y = next.y;
+        } else if (typeof previous.x === "number" && typeof previous.y === "number") {
+          merged.x = previous.x;
+          merged.y = previous.y;
+        }
+        return merged;
+      },
+      throttleMs: WHEEL_THROTTLE_MS,
+      maxPending: 16,
+    });
+  }
+  useEffect(() => {
+    inputSchedulerRef.current?.reset();
+  }, [targetId]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      inputSchedulerRef.current?.dispose();
+      inputSchedulerRef.current = null;
+    };
+  }, []);
   const lastPageRef = useRef<{ url: string; formSignature: string | null }>({ url: "", formSignature: null });
   const hybridStateRef = useRef(hybridState);
   hybridStateRef.current = hybridState;
@@ -351,6 +424,7 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
         : result.activeTargetId ?? result.tabs[0]?.targetId ?? null;
       if (next !== targetId) {
         latestTap.current += 1;
+        inputSchedulerRef.current?.reset();
         viewportEmulation.resetTargetEmulation();
         prevDialogRef.current = false;
         lastPageRef.current = { url: "", formSignature: null };
@@ -368,6 +442,31 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
 
   async function handleInput(event: EgoInputEvent) {
     if (!controlled || !targetId) { return false; }
+    const requestedTarget = targetId;
+    const canNotify = () => mountedRef.current
+      && !releaseStartedRef.current
+      && controlledRef.current
+      && activeTargetRef.current === requestedTarget;
+    if (event.kind === "dialog") {
+      try {
+        // Dialog dismissal must bypass the scheduler: a tap/keyPress that opened
+        // the dialog holds its CDP response until Page.handleJavaScriptDialog runs.
+        const result = await sendInputRef.current({ spaceId, targetId, event });
+        if (result.ok) {
+          return true;
+        }
+        const key = inputFailureKey(result.reason);
+        if (key && canNotify()) {
+          toast.error(t(key));
+        }
+        return false;
+      } catch (error) {
+        if (canNotify()) {
+          toast.error(translateError(t, error, "inputFailed"));
+        }
+        return false;
+      }
+    }
     if (activeMode === "liveScreen" && DIRECT_LIVE_SCREEN_INPUT_KINDS.has(event.kind)) {
       setHybridState((prev) => markLiveScreenInteracted(prev));
     }
@@ -375,14 +474,41 @@ function BrowserSession({ spaceId, initialMode, initialModeSeq, theme, layout, o
     const tracksFocus = isTap || (event.kind === "keyPress" && event.key === "Tab");
     if (isTap) { setFocusResetSeq((value) => value + 1); }
     const request = tracksFocus ? ++latestTap.current : null;
+    const scheduler = inputSchedulerRef.current;
+    if (!scheduler) {
+      return false;
+    }
+    let result: InputRpcResult | null = null;
     try {
-      const result = await sendInput({ spaceId, targetId, event });
-      if (result.ok && request === latestTap.current && result.focusedInput) {
+      const outcome = await scheduler.enqueue(event);
+      if (outcome.status === "reset") {
+        return false;
+      }
+      if (outcome.status === "overloaded") {
+        if (event.kind !== "wheel" && canNotify()) {
+          toast.error(t("errorOverloaded"));
+        }
+        return false;
+      }
+      result = outcome.value;
+    } catch (error) {
+      if (event.kind !== "wheel" && canNotify()) {
+        toast.error(translateError(t, error, "inputFailed"));
+      }
+      return false;
+    }
+    if (result?.ok === true) {
+      if (request !== null && request === latestTap.current && result.focusedInput) {
         setFocus(result.focusedInput);
       }
-      if (result.ok) { return true; }
-    } catch { /* Keep input and RPC payloads out of error messages. */ }
-    if (event.kind !== "wheel") { toast.error(t("inputFailed")); }
+      return true;
+    }
+    if (event.kind !== "wheel" && canNotify()) {
+      const key = inputFailureKey(result?.reason);
+      if (key) {
+        toast.error(t(key));
+      }
+    }
     return false;
   }
 
@@ -582,6 +708,7 @@ interface StreamProps extends Screen, Pick<ViewportProps, "controlled" | "resetK
 /** Keep frame-rate updates local so they never rerender the dock or interrupt typing. */
 function StreamViewport({ spaceId, targetId, layout, onPage, ...props }: StreamProps) {
   const toast = useToast();
+  const { t } = useTranslation(messages);
   const [frame, setFrame] = useState<ViewportProps["frame"]>(null);
   useSubscription(egoStreamSubscription, {
     spaceId, targetId, quality: "medium",
@@ -594,7 +721,7 @@ function StreamViewport({ spaceId, targetId, layout, onPage, ...props }: StreamP
         width: event.width || previous?.width || 0, height: event.height || previous?.height || 0,
       }));
     } else if (event.type === "state") { onPage(event); }
-    else { toast.error(event.message); }
+    else { toast.error(translateError(t, event.message, "streamError")); }
   });
   return <Viewport {...props} frame={frame} compact={layout.compact} />;
 }

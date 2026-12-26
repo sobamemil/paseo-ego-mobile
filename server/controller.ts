@@ -7,9 +7,13 @@ import {
   type EgoTab, type EgoTaskSpace,
 } from "../shared/contracts";
 import { DEFAULT_MOBILE_HEIGHT_PIXELS, DEFAULT_MOBILE_WIDTH_PIXELS } from "../shared/hybrid";
-import { dispatchInput, type InputRequest, type InputResult } from "./controller-input";
+import {
+  dispatchInput, mergeWheelInput, normalizeInputDispatchError,
+  type InputRequest, type InputResult,
+} from "./controller-input";
 import { createStreamRooms } from "./stream-rooms";
 import type { WorkerBridge } from "./worker-manager";
+import { createCoalescingScheduler, type CoalescingScheduler } from "../shared/input-scheduler";
 
 export interface ControlledSpace {
   originalOwnership: EgoOwnership;
@@ -110,6 +114,7 @@ export function createController(deps: ControllerDeps): EgoController {
   const selfReleased = new Map<number, number>();
   const viewportSizes = new Map<string, { width: number; height: number }>();
   const spaceLocks = new Map<number, Promise<void>>();
+  const inputSchedulers = new Map<number, CoalescingScheduler<InputRequest, InputResult>>();
   const leaseGenerations = new Map<number, number>();
   const state = { disposed: false };
   const rooms = createStreamRooms(
@@ -135,6 +140,47 @@ export function createController(deps: ControllerDeps): EgoController {
     }
   }
 
+  function resetInputScheduler(spaceId: number): void {
+    const scheduler = inputSchedulers.get(spaceId);
+    if (!scheduler) {
+      return;
+    }
+    scheduler.reset();
+  }
+
+  async function dispatchControllerInput(request: InputRequest): Promise<InputResult> {
+    if (!controlled.has(request.spaceId)) {
+      return { ok: false, reason: "control_lease_required" };
+    }
+    try {
+      return await dispatchInput(deps.bridge, request, {
+        viewportCenter: resolveViewportCenter(request.spaceId, request.targetId),
+      });
+    } catch (error) {
+      const normalized = normalizeInputDispatchError(error);
+      if (normalized) {
+        return normalized;
+      }
+      throw error;
+    }
+  }
+
+  function inputSchedulerFor(spaceId: number): CoalescingScheduler<InputRequest, InputResult> {
+    const existing = inputSchedulers.get(spaceId);
+    if (existing) {
+      return existing;
+    }
+    const scheduler = createCoalescingScheduler<InputRequest, InputResult>({
+      send: (request) => dispatchControllerInput(request),
+      isContinuous: (request) => request.event.kind === "wheel",
+      mergeContinuous: mergeWheelInput,
+      throttleMs: 0,
+      maxPending: 16,
+    });
+    inputSchedulers.set(spaceId, scheduler);
+    return scheduler;
+  }
+
   async function clearEmulation(spaceId: number): Promise<void> {
     const entry = controlled.get(spaceId);
     if (!entry || !entry.emulationPreset) {
@@ -155,8 +201,13 @@ export function createController(deps: ControllerDeps): EgoController {
     cancelIdleRelease(spaceId);
     const entry = controlled.get(spaceId);
     const releaseMode = requestedMode
-      || (entry && entry.originalOwnership === "agentDelegatedToUser" ? "restore" : "hand_to_agent");
+      || (entry?.originalOwnership === "agentDelegatedToUser"
+        ? "restore"
+        : entry?.originalOwnership === "user"
+          ? "keep_user"
+          : "hand_to_agent");
     try {
+      resetInputScheduler(spaceId);
       await clearEmulation(spaceId);
       rooms.stopSpace(spaceId);
       const result = egoSpaceControlRpc.output.parse(await deps.bridge.request(
@@ -165,6 +216,7 @@ export function createController(deps: ControllerDeps): EgoController {
       selfReleased.set(spaceId, now());
       return { ok: result.ok, ownership: result.ownership };
     } finally {
+      resetInputScheduler(spaceId);
       controlled.delete(spaceId);
     }
   }
@@ -285,6 +337,7 @@ export function createController(deps: ControllerDeps): EgoController {
           ));
           const leaseGen = (leaseGenerations.get(spaceId) ?? 0) + 1;
           leaseGenerations.set(spaceId, leaseGen);
+          resetInputScheduler(spaceId);
           cancelIdleRelease(spaceId);
           controlled.set(spaceId, {
             originalOwnership,
@@ -304,6 +357,9 @@ export function createController(deps: ControllerDeps): EgoController {
 
     async spaceClose(input) {
       return withSpaceLock(input.spaceId, async () => {
+        resetInputScheduler(input.spaceId);
+        inputSchedulers.get(input.spaceId)?.dispose();
+        inputSchedulers.delete(input.spaceId);
         rooms.stopSpace(input.spaceId);
         const entry = controlled.get(input.spaceId);
         if (entry && entry.idleTimer) {
@@ -414,9 +470,19 @@ export function createController(deps: ControllerDeps): EgoController {
         return { ok: false, reason: "targetId required" };
       }
       touchActivity(spaceId);
-      return dispatchInput(deps.bridge, input, {
-        viewportCenter: resolveViewportCenter(spaceId, targetId),
-      });
+      if (input.event.kind === "dialog") {
+        // A paused tap/keyPress holds its CDP response until this dialog is handled.
+        return dispatchControllerInput(input);
+      }
+      const scheduler = inputSchedulerFor(spaceId);
+      const outcome = await scheduler.enqueue(input);
+      if (outcome.status === "overloaded") {
+        return { ok: false, reason: "input_overloaded" };
+      }
+      if (outcome.status === "reset") {
+        return { ok: false, reason: "space_control_changed" };
+      }
+      return outcome.value;
     },
 
     async emulation(input) {
@@ -580,6 +646,10 @@ export function createController(deps: ControllerDeps): EgoController {
       for (const entry of controlled.values()) {
         if (entry.idleTimer) clearTimer(entry.idleTimer);
       }
+      for (const scheduler of inputSchedulers.values()) {
+        scheduler.dispose();
+      }
+      inputSchedulers.clear();
       controlled.clear();
       viewportSizes.clear();
       rooms.dispose();

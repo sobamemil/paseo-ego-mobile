@@ -826,6 +826,203 @@ test("spaceControl serializes take/release per spaceId, blocks stale idle releas
   assert.equal(afterFailedRelease.reason, "control_lease_required");
 });
 
+test("controller input coalesces wheel bursts, bounds discrete overload, and does not block other RPCs", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  let releaseFirstWheel: (() => void) | null = null;
+  let wheelCalls = 0;
+  let tapCalls = 0;
+  let activeTaps = 0;
+  let maxActiveTaps = 0;
+  let releaseFirstTap: (() => void) | null = null;
+
+  fake.bridge.request = async (method, path, body) => {
+    const parsed = Body.parse(body);
+    if (path === "/cdp" && parsed?.params?.type === "mouseWheel") {
+      wheelCalls += 1;
+      if (wheelCalls === 1) {
+        await new Promise<void>((resolve) => { releaseFirstWheel = resolve; });
+      }
+      return baseRequest(method, path, body);
+    }
+    if (path === "/input/tap") {
+      tapCalls += 1;
+      activeTaps += 1;
+      maxActiveTaps = Math.max(maxActiveTaps, activeTaps);
+      try {
+        if (tapCalls === 1) {
+          await new Promise<void>((resolve) => { releaseFirstTap = resolve; });
+        }
+        return await baseRequest(method, path, body);
+      } finally {
+        activeTaps -= 1;
+      }
+    }
+    return baseRequest(method, path, body);
+  };
+
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  // 40 concurrent wheel RPCs must collapse to one in-flight dispatch plus one coalesced pending dispatch.
+  const wheels = Array.from({ length: 40 }, (_, index) => controller.input({
+    spaceId: 1,
+    targetId: "t1",
+    event: { kind: "wheel", deltaX: 0, deltaY: index + 1, x: index, y: 7 },
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(wheelCalls, 1, "only one wheel bridge request in flight");
+
+  // Unrelated control requests remain responsive while input is stalled.
+  const tabs = await controller.tabsList({ spaceId: 1 });
+  assert.equal(tabs.tabs.length, 1);
+  const tabsWhileStalled = await controller.tabAction({ spaceId: 1, action: "activate", targetId: "t1" });
+  assert.equal(tabsWhileStalled.ok, true);
+
+  releaseFirstWheel!();
+  const wheelResults = await Promise.all(wheels);
+  assert.equal(wheelResults.every((result) => result.ok === true), true);
+  assert.equal(wheelCalls, 2, "burst coalesced into exactly one follow-up wheel call");
+  const wheel = fake.calls.filter((call) => call.body?.params?.type === "mouseWheel").at(-1);
+  assert.equal(wheel?.body?.params?.deltaY, 819, "queued wheel deltas are summed (2..40)");
+  assert.equal(wheel?.body?.params?.x, 39, "latest wheel coordinates win");
+
+  // Discrete burst: first tap held, at most maxPending queued, excess rejected cleanly.
+  const firstTap = controller.input({ spaceId: 1, targetId: "t1", event: { kind: "tap", x: 1, y: 2 } });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(tapCalls, 1);
+  const tapBurst = Array.from({ length: 30 }, (_, index) => controller.input({
+    spaceId: 1, targetId: "t1", event: { kind: "tap", x: index + 2, y: 3 },
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseFirstTap!();
+  const tapResults = await Promise.all([firstTap, ...tapBurst]);
+  const rejected = tapResults.filter((result) => result.ok === false);
+  assert.ok(rejected.length >= 10, "overflowing discrete inputs reject cleanly");
+  assert.equal(rejected.every((result) => result.reason === "input_overloaded"), true);
+  assert.ok(tapResults.filter((result) => result.ok === true).length <= 17,
+    "accepted discrete inputs stay bounded");
+  assert.equal(tapCalls, tapResults.filter((result) => result.ok === true).length);
+  assert.equal(maxActiveTaps, 1, "discrete inputs dispatch one at a time");
+});
+
+test("controller dialog input bypasses scheduler while a tap is in flight", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  let tapStarted = false;
+  let releaseTap: (() => void) | null = null;
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/input/tap") {
+      tapStarted = true;
+      await new Promise<void>((resolve) => { releaseTap = resolve; });
+    }
+    return baseRequest(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  const tap = controller.input({ spaceId: 1, targetId: "t1", event: { kind: "tap", x: 1, y: 2 } });
+  while (!tapStarted) {
+    await Promise.resolve();
+  }
+  assert.ok(releaseTap, "tap dispatch is in flight");
+
+  const dialog = await Promise.race([
+    controller.input({ spaceId: 1, targetId: "t1", event: { kind: "dialog", action: "accept" } }),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 100)),
+  ]);
+  assert.ok(dialog, "dialog input must not queue behind the paused tap");
+  assert.equal(dialog.ok, true);
+  assert.ok(fake.calls.some((call) => call.body?.method === "Page.handleJavaScriptDialog"));
+
+  (releaseTap as () => void)();
+  const tapResult = await tap;
+  assert.equal(tapResult.ok, true);
+});
+
+test("controller input maps scheduler reset to space_control_changed", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  let releaseTap: (() => void) | null = null;
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/input/tap") {
+      await new Promise<void>((resolve) => { releaseTap = resolve; });
+    }
+    return baseRequest(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  const first = controller.input({ spaceId: 1, targetId: "t1", event: { kind: "tap", x: 1, y: 2 } });
+  const second = controller.input({ spaceId: 1, targetId: "t1", event: { kind: "tap", x: 2, y: 3 } });
+  while (!releaseTap) {
+    await Promise.resolve();
+  }
+  const released = await controller.spaceControl({ spaceId: 1, action: "release" });
+  assert.equal(released.ok, true);
+  assert.deepEqual(await first, { ok: false, reason: "space_control_changed" });
+  assert.deepEqual(await second, { ok: false, reason: "space_control_changed" });
+  (releaseTap as () => void)();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+});
+
+test("spaceControl release defaults to keep_user for originally user-owned spaces", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  fake.bridge.request = async (method, path, body) => {
+    if (path === "/spaces") {
+      return { spaces: [{ id: 1, name: "demo", ownership: "user", recentTabTitles: [] }] };
+    }
+    return baseRequest(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+  await controller.spaceControl({ spaceId: 1, action: "release" });
+  const release = fake.calls.find((call) => (
+    call.path === "/space/control" && call.body?.action === "release"
+  ));
+  assert.equal(release?.body?.releaseMode, "keep_user");
+});
+
+test("controller input preserves input_timeout distinction from worker and transport failures", async () => {
+  const fake = fakeBridge();
+  const baseRequest = fake.bridge.request;
+  fake.bridge.request = async (method, path, body) => {
+    const parsed = Body.parse(body);
+    if (path === "/input/tap" || path === "/input/text-delta") {
+      throw new Error("input_timeout");
+    }
+    if (path === "/cdp" && (
+      parsed?.method === "Input.insertText"
+      || parsed?.method === "Page.handleJavaScriptDialog"
+    )) {
+      throw new Error("input_timeout");
+    }
+    return baseRequest(method, path, body);
+  };
+  const controller = controllerWith(fake.bridge);
+  await controller.spaceControl({ spaceId: 1, action: "take" });
+
+  assert.deepEqual(
+    await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "insertText", text: "x" } }),
+    { ok: false, reason: "input_timeout" },
+  );
+  assert.deepEqual(
+    await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "tap", x: 1, y: 2 } }),
+    { ok: false, reason: "input_timeout" },
+  );
+  assert.deepEqual(
+    await controller.input({
+      spaceId: 1, targetId: "t1", event: { kind: "textDelta", deleteCount: 0, insertText: "x" },
+    }),
+    { ok: false, reason: "input_timeout" },
+  );
+  assert.deepEqual(
+    await controller.input({ spaceId: 1, targetId: "t1", event: { kind: "dialog", action: "dismiss" } }),
+    { ok: false, reason: "input_timeout" },
+  );
+});
+
 test("refreshCaptcha enforces controlled and inline leases, suppresses duplicate watcher alerts, and sanitizes errors", async () => {
   const fake = fakeBridge();
   const baseRequest = fake.bridge.request;

@@ -16,7 +16,7 @@ import {
 } from "../shared/contracts";
 import { isQuickFillAvailable, resolveInlineFormSubmit } from "../shared/hybrid";
 import { egoMobileDeviceSettings, egoMobileSettings } from "../shared/settings";
-import { messages } from "./messages";
+import { messages, translateError } from "./messages";
 import { QuickFillCard, type QuickFillRefreshResult, type QuickFillSubmitResult } from "./quick-fill-card";
 import { detectClientRuntime, isWebDocumentFocused } from "./web";
 
@@ -190,7 +190,9 @@ export function ChatHandoffBanner({ agentId, theme, openScreen }: PluginChatFoot
       const result = await openWindow({ spaceId: targetSpaceId });
       if (!isCurrentBannerTarget(targetAgentId, targetSpaceId)) { return; }
       if (!result.ok) {
-        const message = result.reason ? t("desktopOpenFailedReason", { reason: result.reason }) : t("desktopOpenFailed");
+        const message = result.reason
+          ? translateError(t, result.reason, "desktopOpenFailed")
+          : t("desktopOpenFailed");
         toast.error(message);
         openLiveScreen();
       }
